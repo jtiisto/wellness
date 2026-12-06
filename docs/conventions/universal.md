@@ -38,18 +38,49 @@ Every project imports this module. It is how work is done, whatever the stack.
   exact scope, the rules (no commits, no spec edits, which files another agent owns),
   the gate to run, and the report format (files changed, test counts, coverage,
   measured deviations from the spec).
+- **Subagent models are set per harness, never left to accident:**
+  - **Claude Code** (main session on **Fable** for planning, judgment, merges and the
+    owner's questions): every `Agent` call passes `model: "opus"` explicitly — for
+    building, auditing, research and review alike. The tool's default inherits the
+    main session's model, which is the most expensive one; a brief that forgets the
+    parameter costs several times what the same work costs on Opus (hush-family,
+    2026-11-25: four builders inherited Fable and used about a million tokens).
+  - **Antigravity / Gemini**: the main session runs **Gemini 4 Carbon (Medium)**
+    during interactive planning, `/grill-me` and spec drafting for fast turnaround,
+    and switches to **Gemini 4 Carbon (High)** during build and review-triage phases.
+    Because `invoke_subagent` exposes tier aliases (`inherit`, `pro`, `flash`,
+    `flash_lite`) with no separate effort flag, builder and audit subagents
+    (`TypeName: "self"`) pass `Model: "inherit"` while the main session is on
+    **Gemini 4 Carbon (High)** so they inherit High effort (or `Model: "pro"` when
+    the main session is on Medium); read-only explorers (`TypeName: "research"`) pass
+    `Model: "flash"` (**Gemini 4 Neon**) explicitly. (Owner, 2026-12-06.)
 - A subagent never commits. The main agent reads the diff, runs the gate, amends specs
   and commits.
-- Parallel agents work in git worktrees under `.claude/worktrees/` (gitignored), at
-  most three at once, partitioned by file (two agents never edit the same file); the
-  main agent merges them and deletes the worktrees' build output.
+- **At most three subagents at once, of any kind** — builders, read-only audits,
+  researchers and web fetches all count. Parallel builders work in git worktrees
+  under `.claude/worktrees/` (gitignored), partitioned by file (two agents never
+  edit the same file); the main agent merges them and deletes the worktrees' build
+  output.
 - **Codex reviews** read-only at every milestone boundary, and again over the fix
   diff: `codex exec --skip-git-repo-check -s read-only -C <dir> -o <report.md> - < <prompt.md>`,
-  one session per area, detached. Ask for a findings table (severity, file:line,
+  one session per area, each as its **own background Bash task** whose exit is the
+  notification (`run_in_background`), never launched and then polled. **Never wait
+  on a process by `pgrep`/`pkill -f` pattern**: a wait loop in the same shell as the
+  launch matches its own command line and never ends (hush-family, 2026-11-25: eight
+  hours on a finished review, the second time this class of mistake cost a night);
+  bracketing the first character does not help when the launch text is in the same
+  line. Wait on a pid file (`kill -0`), on the report file, or on the task
+  notification. Ask for a findings table (severity, file:line,
   problem, concrete failure scenario, fix), a "verified correct" list and spec
   contradictions with citations. The main agent triages every finding ("fix, with a
   regression test" or "accepted, not fixed, because …") and logs findings and
   resolutions in the project's review log.
+- **A fix pass is committed per phase but not pushed until Codex has reviewed its
+  diff and the triage is in the review log.** The pre-push gate proves the tests
+  pass, not that the change is right; pushing first turned the review into an
+  afterthought and let a device-visible defect reach main (hush-family,
+  2026-11-25). Docs-only commits and the owner's explicit "push now" are the
+  exceptions.
 
 ## Tests
 - Unit and integration tests are written with the code, not after it.
@@ -113,7 +144,9 @@ applies no settings. (The Kover configuration-cache rule was written from share 
   for the project it is run in, and it runs in two places:
   - *At every session start* (a new, resumed or cleared session), through a Claude
     Code `SessionStart` hook that `bin/install-session-hook.sh` adds once per
-    machine. It fetches this repo and reports a clone that is behind its upstream
+    machine (in harnesses without that hook, such as Antigravity, run
+    `../conventions/bin/check-adoption.sh --session` manually when the sibling
+    checkout exists). It fetches this repo and reports a clone that is behind its upstream
     or has diverged from it, the project's pending rows (read from the fetched
     ledger when the clone is behind) and a stale mirror; also an origin it could
     not reach and a ledger it could not parse. It prints nothing when there is
@@ -187,6 +220,19 @@ owner asks.
 - Which role a machine has is stated in the machine-role block of its user-level
   `~/.claude/CLAUDE.md` (template: `machine-role.md` in this repo). Where it says a
   checkout is not a dev checkout, that wins over this module.
+
+### Publishing
+Publishing is pushing a project's built artifact to an external platform the owner
+holds an account on (Cloudflare, Google Play; later perhaps npm or PyPI). It is not a
+production deploy: there is no server of ours and no pull-only checkout, so the ops
+instance is not involved. Publishing is done from the dev checkout on the development
+machine, through the project's publish runbook, and only when the owner asks for that
+release: a publish is outward-facing and not retractable, so each one is approved by
+the owner. A push to main never publishes anything. A project that publishes states in
+its `CLAUDE.md` the platform, the command, the credential file by name and the stop
+conditions (the gate green, the version bumped, the owner's go). Credentials follow
+Secrets below: untracked per-machine files outside every repo, never read into a chat.
+(Owner, 2026-11-23.)
 
 ## Secrets
 Passwords, tokens and keys are never in a tracked file. They live in untracked,

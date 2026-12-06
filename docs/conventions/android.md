@@ -76,8 +76,11 @@ plugins, Koin for DI. Imported by every project that has an Android build.
   tests run. To read the real verdict after a suspect failure:
   `./gradlew :koverCachedVerifyAggregated --rerun :koverVerifyAggregated
   --no-build-cache`.
-- `bin/check-android-gate.sh <project-root>` verifies all three; a project's guard test
-  runs it, and `ADOPTION.md` says which projects have.
+- `bin/check-android-gate.sh <project-root>` verifies all three; a project whose
+  Gradle root is not `android/`, or that has several (hush-family's three apps),
+  passes `--properties <root>/gradle.properties` and `--hook <file>` and runs it
+  once per root. A project's guard test runs it, and `ADOPTION.md` says which
+  projects have.
 
 ## Devices
 - **The usual path:** a headless emulator on the build machine for every device
@@ -101,7 +104,9 @@ plugins, Koin for DI. Imported by every project that has an Android build.
   item of a tab group (`selectable` with `Role.Tab`) reports `selected="true"` and
   `clickable="false"`, which is Compose's own tab semantics and what TalkBack should
   announce; it is found by the same description and never needs driving (share M2,
-  owner 2026-10-23). A described node with readable children gets its description
+  owner 2026-10-23). The chosen row of a single-select group (`selectable` with
+  `Role.RadioButton`) is the same case and the same exception (hush-family,
+  owner 2026-11-30). A described node with readable children gets its description
   moved to a fake child by Compose, so a control clears its children's semantics
   (`clearAndSetSemantics`) and describes its own node. A text field cannot (its
   editable text is what is read), so a text field's description sits on a fake
@@ -112,7 +117,8 @@ plugins, Koin for DI. Imported by every project that has an Android build.
   before that change boots through `sg kvm -c "…"`. Flags: `-no-window -no-audio
   -no-boot-anim -gpu swiftshader_indirect -no-snapshot`;
   let the guest settle about 60 s. Bracket `pgrep`/`pkill -f` patterns
-  (`'[q]emu-system'`) or they match and kill the invoking shell.
+  (`'[q]emu-system'`) or they match and kill the invoking shell — and never put
+  the launch and a `pgrep` wait in one command line (universal.md, Agents).
 - Instrumented tests run only in emulator sessions, never in hooks.
 - **Nothing is done until it has run on a device.** Each project's smoke path runs on
   an emulator before a milestone is called done, and on the owner's phone before a
@@ -133,3 +139,9 @@ plugins, Koin for DI. Imported by every project that has an Android build.
   release build unsigned; it still builds.
 - `~/.keystores/<app>.signing.properties` holds each app's four lines for setting up
   a machine.
+- The certificate's distinguished name is passed with `-dname`, spelled out from
+  the owner's facts (the business name, state and country), never typed at
+  keytool's prompts and never inferred from a name or a keystore's country code
+  (hush-family, 2026-11-26: three keystores carried a guessed `C=FI`; regenerated
+  only because nothing had been uploaded). A keystore's name cannot change after
+  the first store upload.
