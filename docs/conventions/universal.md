@@ -53,7 +53,18 @@ Every project imports this module. It is how work is done, whatever the stack.
     (`TypeName: "self"`) pass `Model: "inherit"` while the main session is on
     **Gemini 4 Carbon (High)** so they inherit High effort (or `Model: "pro"` when
     the main session is on Medium); read-only explorers (`TypeName: "research"`) pass
-    `Model: "flash"` (**Gemini 4 Neon**) explicitly. (Owner, 2026-12-06.)
+    `Model: "flash"` (**Gemini 4 Neon**) explicitly. (Owner, 2026-12-06.) Long
+    background commands (`git-commit-push.sh`, `codex exec`) pass
+    `WaitMsBeforeAsync: 500` on `run_command` and end the step right away so the tool
+    call detaches in 500 ms. Each machine running `agy` sets
+    `"queuedMessages": "send-immediately"` in
+    `~/.gemini/antigravity-cli/settings.json`: unlike Claude Code, an active
+    background task or subagent keeps the `agy` turn in `RUN_STATE_RUNNING`, so the
+    default `"queue"` holds the owner's prompt until the task exits instead of waking
+    the main thread interactively (wellness, 2026-12-07: a nine-minute pre-push hook
+    blocked the main chat even after a 500 ms detach). `"send-immediately"` delivers
+    follow-up messages into the parked turn without signalling the running task.
+    (Owner, 2026-12-07.)
 - A subagent never commits. The main agent reads the diff, runs the gate, amends specs
   and commits.
 - **At most three subagents at once, of any kind** — builders, read-only audits,
@@ -64,7 +75,8 @@ Every project imports this module. It is how work is done, whatever the stack.
 - **Codex reviews** read-only at every milestone boundary, and again over the fix
   diff: `codex exec --skip-git-repo-check -s read-only -C <dir> -o <report.md> - < <prompt.md>`,
   one session per area, each as its **own background Bash task** whose exit is the
-  notification (`run_in_background`), never launched and then polled. **Never wait
+  notification (`run_in_background` in Claude Code; `run_command` with
+  `WaitMsBeforeAsync: 500` in Antigravity), never launched and then polled. **Never wait
   on a process by `pgrep`/`pkill -f` pattern**: a wait loop in the same shell as the
   launch matches its own command line and never ends (hush-family, 2026-11-25: eight
   hours on a finished review, the second time this class of mistake cost a night);
@@ -195,9 +207,10 @@ subagent is done when its turn ends, so it cannot wait on a long push or report 
 4. Stage specific paths. Never `git add -A`, never `.env` or credential files.
 5. From the project root, run `../conventions/bin/git-commit-push.sh
    commit|push|both --message "…" --files "path …"` (paths relative to the project
-   root) with `run_in_background`; the hooks outlast the foreground timeout. Say it
-   was started and move on. Where the project's hooks need an environment (a venv),
-   activate it in the same command.
+   root) in the background (`run_in_background` in Claude Code; `run_command` with
+   `WaitMsBeforeAsync: 500` in Antigravity); the hooks outlast the foreground
+   timeout. Say it was started and move on. Where the project's hooks need an
+   environment (a venv), activate it in the same command.
 6. When it exits, read its output. For a push, confirm `IN_SYNC` (local `HEAD` equals
    upstream). Report the commit hash, the push result and the gate's test and
    coverage summary.
