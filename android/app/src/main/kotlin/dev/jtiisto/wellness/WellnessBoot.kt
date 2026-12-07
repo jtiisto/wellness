@@ -1,6 +1,7 @@
 package dev.jtiisto.wellness
 
 import dev.jtiisto.wellness.core.data.analysis.AnalysisStore
+import dev.jtiisto.wellness.core.data.assistant.AssistantStore
 import dev.jtiisto.wellness.core.data.di.CoachScheduler
 import dev.jtiisto.wellness.core.data.di.HrScheduler
 import dev.jtiisto.wellness.core.data.di.JournalScheduler
@@ -55,5 +56,6 @@ fun bootWellness(koin: Koin): ServerResolution {
     // foreground event that arrives before the first visit has to be latched,
     // and there is nothing to latch it if the store does not exist.
     koin.get<AnalysisStore>().start()
+    koin.get<AssistantStore>().start()
     return resolution
 }

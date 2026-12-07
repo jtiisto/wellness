@@ -78,6 +78,9 @@ class TrendsRepositoryTest {
             rows.remove(module to key)
         }
 
+        override suspend fun listKeys(module: String): List<String> =
+            rows.keys.filter { it.first == module }.map { it.second }
+
         override suspend fun clearModule(module: String) {
             rows.keys.removeAll { it.first == module }
         }

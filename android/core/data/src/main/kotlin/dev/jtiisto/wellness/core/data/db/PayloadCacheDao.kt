@@ -34,6 +34,9 @@ interface PayloadCacheDao {
     @Query("DELETE FROM payload_cache WHERE module = :module AND key = :key")
     suspend fun delete(module: String, key: String)
 
+    @Query("SELECT key FROM payload_cache WHERE module = :module")
+    suspend fun listKeys(module: String): List<String>
+
     @Query("DELETE FROM payload_cache WHERE module = :module")
     suspend fun clearModule(module: String)
 }

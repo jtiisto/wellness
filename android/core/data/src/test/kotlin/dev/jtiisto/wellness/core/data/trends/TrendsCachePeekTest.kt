@@ -196,6 +196,9 @@ class TrendsCachePeekTest {
                 rows[module to key]
             }
 
+        override suspend fun listKeys(module: String): List<String> =
+            rows.keys.filter { it.first == module }.map { it.second }
+
         override suspend fun delete(module: String, key: String) {
             deletes += 1
             rows.remove(module to key)

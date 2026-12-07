@@ -143,6 +143,9 @@ class ServerSwitchIntegrationTest {
             rows.remove("$module|$key")
         }
 
+        override suspend fun listKeys(module: String): List<String> =
+            rows.keys.filter { it.startsWith("$module|") }.map { it.removePrefix("$module|") }
+
         override suspend fun clearModule(module: String) {
             rows.keys.removeIf { it.startsWith("$module|") }
         }

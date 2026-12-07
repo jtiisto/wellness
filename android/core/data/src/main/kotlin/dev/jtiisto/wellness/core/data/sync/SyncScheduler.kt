@@ -1,13 +1,18 @@
 package dev.jtiisto.wellness.core.data.sync
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.plus
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -37,6 +42,15 @@ import kotlinx.serialization.json.put
  *   this scheduler's internal flight.
  * @param isNetworkError decides silent-retry (network) vs [onServerError].
  */
+/** Outcome of [SyncScheduler.awaitFlushIfNeeded] for `PreTurnSyncBarrier`. */
+enum class FlushOutcome {
+    CLEAN,
+    FLUSHED,
+    DIRTY_REMAINING,
+    OFFLINE,
+    STOPPED,
+}
+
 class SyncScheduler(
     scope: CoroutineScope,
     private val name: String,
@@ -63,6 +77,7 @@ class SyncScheduler(
     private var pendingSync = false
     private var syncInFlight = false
     private var stopped = false
+    private val flightWaiters = mutableListOf<CompletableDeferred<Unit>>()
 
     /** Called by mutators after marking data dirty. Resets the debounce timer. */
     fun scheduleUpload() {
@@ -160,6 +175,107 @@ class SyncScheduler(
         cancelRetryTimer()
     }
 
+    /**
+     * Ensure any in-flight sync finishes and flush dirty data once if needed.
+     *
+     * Pre-flight waits and dirty checks run on the caller's coroutine switched
+     * onto [control] (so caller cancellation during pre-flight aborts cleanly
+     * without leaving a queued upload behind, and a failing [hasDirtyData]
+     * probe propagates instead of silently reporting [FlushOutcome.CLEAN]).
+     * Once an upload flight actually starts, it runs detached on [control]
+     * behind a [CompletableDeferred] waiter so caller cancellation (`8s`
+     * barrier timeout or local `CANCEL`) never aborts an in-flight upload.
+     */
+    suspend fun awaitFlushIfNeeded(awaitExternalIdle: suspend () -> Unit = {}): FlushOutcome =
+        awaitFlushIfNeededWithLock { probe ->
+            awaitExternalIdle()
+            probe()
+        }
+
+    /**
+     * Ensure any in-flight sync finishes and flush dirty data once if needed,
+     * running the clean dirty probe inside [withExternalLock] so an external
+     * ForceSync / Worker flight cannot overlap the probe even before its
+     * observable `isSyncing` flag rises.
+     *
+     * Pre-flight quiescence, dirty probing, and flight admission (`syncInFlight = true`)
+     * execute atomically inside one `withContext(Dispatchers.Main.immediate)`
+     * handoff with [CoroutineStart.UNDISPATCHED], so pre-admission caller
+     * cancellation never leaves a queued upload behind and no competing flight
+     * can steal admission in between. Once admitted, the upload runs detached
+     * on [control] so mid-upload caller cancellation leaves it intact.
+     */
+    suspend fun awaitFlushIfNeededWithLock(
+        withExternalLock: suspend (suspend () -> Boolean) -> Boolean,
+    ): FlushOutcome {
+        val admission = withContext(Dispatchers.Main.immediate) {
+            if (stopped) return@withContext PreFlightAdmission.Done(FlushOutcome.STOPPED)
+            val needsFlush = awaitQuiescentAndProbeDirty(withExternalLock)
+            currentCoroutineContext().ensureActive()
+            if (stopped) return@withContext PreFlightAdmission.Done(FlushOutcome.STOPPED)
+            if (!needsFlush) return@withContext PreFlightAdmission.Done(FlushOutcome.CLEAN)
+            if (!isOnline()) return@withContext PreFlightAdmission.Done(FlushOutcome.OFFLINE)
+
+            val flightDone = CompletableDeferred<Unit>()
+            cancelDebounce()
+            cancelRetryTimer()
+            pendingSync = false
+            val flightJob = control.launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    runSync(TRIGGER_BARRIER)
+                } finally {
+                    flightDone.complete(Unit)
+                }
+            }
+            flightJob.invokeOnCompletion { flightDone.complete(Unit) }
+            PreFlightAdmission.Admitted(flightDone)
+        }
+
+        when (admission) {
+            is PreFlightAdmission.Done -> return admission.outcome
+            is PreFlightAdmission.Admitted -> admission.flightDone.await()
+        }
+
+        return withContext(Dispatchers.Main.immediate) {
+            if (stopped) return@withContext FlushOutcome.STOPPED
+            val stillDirty = awaitQuiescentAndProbeDirty(withExternalLock)
+            if (stopped) return@withContext FlushOutcome.STOPPED
+            when {
+                !stillDirty -> FlushOutcome.FLUSHED
+                !isOnline() -> FlushOutcome.OFFLINE
+                else -> FlushOutcome.DIRTY_REMAINING
+            }
+        }
+    }
+
+    private sealed interface PreFlightAdmission {
+        data class Done(val outcome: FlushOutcome) : PreFlightAdmission
+        data class Admitted(val flightDone: CompletableDeferred<Unit>) : PreFlightAdmission
+    }
+
+    /**
+     * Wait out scheduler-owned flights and run the propagating [hasDirtyData]
+     * probe inside [withExternalLock] (holding the store's sync mutex across
+     * the probe), looping if a flight ran in the interim.
+     */
+    private suspend fun awaitQuiescentAndProbeDirty(
+        withExternalLock: suspend (suspend () -> Boolean) -> Boolean,
+    ): Boolean {
+        while (true) {
+            while (syncInFlight) {
+                val waiter = CompletableDeferred<Unit>()
+                flightWaiters += waiter
+                waiter.await()
+            }
+            val dirty = withExternalLock {
+                pendingSync || hasDirtyData()
+            }
+            if (!syncInFlight && !isSyncing()) {
+                return dirty || pendingSync
+            }
+        }
+    }
+
     // --- Internal: all of the below runs on [control] ---
 
     /**
@@ -232,6 +348,9 @@ class SyncScheduler(
             handleError(error)
         } finally {
             syncInFlight = false
+            val waiters = flightWaiters.toList()
+            flightWaiters.clear()
+            waiters.forEach { it.complete(Unit) }
             if (pendingSync || hasDirtyDataQuietly()) {
                 pendingSync = false
                 armDebounce()
@@ -325,5 +444,6 @@ class SyncScheduler(
         private const val TRIGGER_REQUEST = "request"
         private const val TRIGGER_RETRY = "retry"
         private const val TRIGGER_POLL = "poll"
+        private const val TRIGGER_BARRIER = "barrier"
     }
 }

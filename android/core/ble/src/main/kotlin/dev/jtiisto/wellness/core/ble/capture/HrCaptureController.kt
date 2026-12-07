@@ -15,6 +15,18 @@ package dev.jtiisto.wellness.core.ble.capture
  * interface is what makes "every surface starts and stops capture the same way"
  * a fact rather than a convention.
  */
+/**
+ * Outcome observed by `PreTurnSyncBarrier` when awaiting an in-flight strap
+ * capture teardown before launching an Assistant turn.
+ */
+enum class CaptureStopOutcome {
+    IDLE,
+    RECORDING_ACTIVE,
+    CLOSED,
+    LEFT_OPEN,
+    DISPATCH_FAILED,
+}
+
 interface HrCaptureController {
 
     /**
@@ -52,4 +64,10 @@ interface HrCaptureController {
 
     /** Stop the running capture. Doing nothing when none is running is correct. */
     fun stop()
+
+    /**
+     * Await any stop intent dispatched immediately prior to an Assistant turn,
+     * or report whether capture is currently idle vs actively recording.
+     */
+    suspend fun awaitPendingStop(): CaptureStopOutcome = CaptureStopOutcome.IDLE
 }

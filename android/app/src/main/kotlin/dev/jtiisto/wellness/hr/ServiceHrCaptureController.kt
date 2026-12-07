@@ -5,6 +5,7 @@ import android.app.ServiceStartNotAllowedException
 import android.content.Context
 import android.content.pm.PackageManager
 import android.util.Log
+import dev.jtiisto.wellness.core.ble.capture.CaptureStopOutcome
 import dev.jtiisto.wellness.core.ble.capture.HrCaptureController
 import dev.jtiisto.wellness.core.data.sync.SyncErrorEvents
 
@@ -27,6 +28,7 @@ import dev.jtiisto.wellness.core.data.sync.SyncErrorEvents
 class ServiceHrCaptureController(
     private val context: Context,
     private val errors: SyncErrorEvents,
+    private val stopRegistry: PendingCaptureStopRegistry,
 ) : HrCaptureController {
 
     override fun canStart(): Boolean =
@@ -83,8 +85,18 @@ class ServiceHrCaptureController(
      * ever were reached, the service it failed to reach is not running either.
      */
     override fun stop() {
-        runCatching { context.startService(HrCaptureService.stopIntent(context)) }
+        val registration = stopRegistry.beginStop()
+        if (!registration.shouldDispatch) return
+        val dispatched = runCatching {
+            context.startService(HrCaptureService.stopIntent(context, registration.token))
+        }
+        if (dispatched.isFailure || dispatched.getOrNull() == null) {
+            stopRegistry.completeDispatchFailed(registration.token)
+        }
     }
+
+    override suspend fun awaitPendingStop(): CaptureStopOutcome =
+        stopRegistry.awaitPendingStop()
 
     private companion object {
         const val TAG = "HrCapture"

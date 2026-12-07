@@ -7,6 +7,11 @@ import dev.jtiisto.wellness.core.data.WellnessJson
 import dev.jtiisto.wellness.core.data.analysis.AnalysisEvents
 import dev.jtiisto.wellness.core.data.analysis.AnalysisRepository
 import dev.jtiisto.wellness.core.data.analysis.AnalysisStore
+import dev.jtiisto.wellness.core.data.assistant.AssistantApi
+import dev.jtiisto.wellness.core.data.assistant.AssistantEvents
+import dev.jtiisto.wellness.core.data.assistant.AssistantRepository
+import dev.jtiisto.wellness.core.data.assistant.AssistantStore
+import dev.jtiisto.wellness.core.data.assistant.PreTurnSyncBarrier
 import dev.jtiisto.wellness.core.data.coach.CoachSyncStore
 import dev.jtiisto.wellness.core.data.coach.SetEventRecorder
 import dev.jtiisto.wellness.core.data.db.WELLNESS_MIGRATIONS
@@ -92,6 +97,9 @@ val AnalysisControlContext = named("analysisControlContext")
 /** Single-threaded control dispatcher for [ShellModulesStore]. */
 val ShellControlContext = named("shellControlContext")
 
+/** Single-threaded control dispatcher for [AssistantStore]. */
+val AssistantControlContext = named("assistantControlContext")
+
 /** The app's `versionName`, supplied by `:app` — the export's `client` field. */
 val AppVersionName = named("appVersionName")
 
@@ -116,6 +124,11 @@ fun coreDataModule(builtInUrl: String) = module {
     single<CoroutineContext>(ShellControlContext) {
         Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "shell-control").apply { isDaemon = true }
+        }.asCoroutineDispatcher()
+    }
+    single<CoroutineContext>(AssistantControlContext) {
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "assistant-control").apply { isDaemon = true }
         }.asCoroutineDispatcher()
     }
 
@@ -158,6 +171,7 @@ fun coreDataModule(builtInUrl: String) = module {
     single { AnalysisApi(client = get(), config = get(), json = get()) }
     single { HrApi(client = get(), config = get()) }
     single { ShellModulesApi(client = get(), config = get()) }
+    single { AssistantApi(client = get(), config = get(), session = get(), json = get(), debugLog = get()) }
 
     single { ConnectivityMonitor(androidContext()) }
     single { SyncErrorEvents() }
@@ -197,6 +211,46 @@ fun coreDataModule(builtInUrl: String) = module {
             debugLog = get(),
             scope = get(AppScope),
             controlContext = get(ShellControlContext),
+        )
+    }
+    single { AssistantEvents() }
+    single {
+        AssistantRepository(
+            api = get(),
+            cacheDao = get(),
+            debugLog = get(),
+            session = get(),
+            json = get(),
+        )
+    }
+    single {
+        val coachStore = get<CoachSyncStore>()
+        val journalStore = get<JournalSyncStore>()
+        val hrStore = get<HrSyncStore>()
+        PreTurnSyncBarrier(
+            coachScheduler = get(CoachScheduler),
+            coachIdle = coachStore::awaitIdle,
+            journalScheduler = get(JournalScheduler),
+            journalIdle = journalStore::awaitIdle,
+            hrCaptureController = get(),
+            hrCaptureQuiesce = get<HrCaptureStore>()::awaitQuiescence,
+            hrScheduler = get(HrScheduler),
+            hrSyncQuiesce = hrStore::awaitQuiescence,
+            coachWithLock = { probe -> coachStore.withQuiescentLock(probe) },
+            journalWithLock = { probe -> journalStore.withQuiescentLock(probe) },
+            hrWithLock = { probe -> hrStore.withQuiescentLock(probe) },
+        )
+    }
+    single {
+        val koinScope = this
+        AssistantStore(
+            repository = get(),
+            barrier = get(),
+            events = get(),
+            debugLog = get(),
+            requestCoachSync = { koinScope.get<SyncScheduler>(CoachScheduler).requestSync() },
+            scope = get(AppScope),
+            controlContext = get(AssistantControlContext),
         )
     }
 
@@ -401,6 +455,7 @@ fun coreDataModule(builtInUrl: String) = module {
                 get<HrSyncStore>()::awaitQuiescence,
             ),
             stopAnalysis = get<AnalysisStore>()::stopAndJoin,
+            stopAssistant = get<AssistantStore>()::stopAndJoin,
             stopShellModules = get<ShellModulesStore>()::stopAndJoin,
             backgroundWork = SyncFlushWorker.canceller(context),
             dao = get(),

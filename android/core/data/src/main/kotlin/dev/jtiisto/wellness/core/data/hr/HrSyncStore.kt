@@ -189,6 +189,10 @@ class HrSyncStore(
         flushMutex.withLock { }
     }
 
+    /** Execute [block] while holding [flushMutex] so a pending-telemetry probe cannot overlap an external flush. */
+    suspend fun <T> withQuiescentLock(block: suspend () -> T): T =
+        flushMutex.withLock { block() }
+
     /**
      * Everything, in one run and on one quarantine budget: sessions, then the
      * two event logs, then samples.

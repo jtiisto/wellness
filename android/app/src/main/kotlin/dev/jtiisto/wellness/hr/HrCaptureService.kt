@@ -14,6 +14,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import dev.jtiisto.wellness.core.ble.BleLog
 import dev.jtiisto.wellness.core.ble.buffer.IntervalBuffer
+import dev.jtiisto.wellness.core.ble.capture.CaptureStopOutcome
 import dev.jtiisto.wellness.core.ble.capture.HrCaptureState
 import dev.jtiisto.wellness.core.ble.capture.withCaptureSession
 import dev.jtiisto.wellness.core.ble.capture.InactivityAction
@@ -93,6 +94,7 @@ class HrCaptureService : Service() {
     private val scanner: BleScanner by inject()
     private val bootstrap: ServerBootstrap by inject()
     private val bleLog: BleLog by inject()
+    private val stopRegistry: PendingCaptureStopRegistry by inject()
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val notification by lazy { HrCaptureNotification(this) }
@@ -118,6 +120,8 @@ class HrCaptureService : Service() {
      * Null until [beginCapture] has one.
      */
     private var startedSessionId: String? = null
+    private var ownedCaptureGeneration: Long? = null
+    private var ownedStopToken: Long? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -128,7 +132,15 @@ class HrCaptureService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when {
-            intent?.action == ACTION_STOP -> stopCapture()
+            intent?.action == ACTION_STOP -> {
+                val stopToken = intent.takeIf { it.hasExtra(EXTRA_STOP_TOKEN) }
+                    ?.getLongExtra(EXTRA_STOP_TOKEN, 0L)
+                val claimedToken = stopRegistry.claimServiceStop(stopToken, ownedCaptureGeneration)
+                if (claimedToken != null) {
+                    ownedStopToken = claimedToken
+                    stopCapture(claimedToken)
+                }
+            }
 
             intent?.getStringExtra(EXTRA_DEVICE_ADDRESS) != null -> startCapture(
                 address = intent.getStringExtra(EXTRA_DEVICE_ADDRESS),
@@ -192,6 +204,8 @@ class HrCaptureService : Service() {
             finishTeardown()
             return false
         }
+        ownedCaptureGeneration = stopRegistry.onServiceCaptureAccepted()
+        ownedStopToken = null
         val deviceAddress = requireNotNull(address)
 
         // CONNECTING, not SCANNING: capture goes straight at a known address.
@@ -426,9 +440,13 @@ class HrCaptureService : Service() {
      * after the teardown had already looked for a connection to close, and open
      * one afterwards.
      */
-    private fun stopCapture() {
-        if (!lifecycle.claimStop()) return
+    private fun stopCapture(stopToken: Long? = null) {
+        if (!lifecycle.claimStop()) {
+            stopRegistry.completeIfNotRunning(CaptureStopOutcome.IDLE, stopToken)
+            return
+        }
         serviceScope.launch {
+            var stopResult = CaptureStopResult.LEFT_OPEN
             try {
                 // Cancel and wait: nothing may publish a session or open a link
                 // after the stop has been decided.
@@ -447,12 +465,21 @@ class HrCaptureService : Service() {
                     bleLog.log("capture stop FAILED: ${e.javaClass.simpleName}")
                     CaptureStopResult.LEFT_OPEN
                 }
+                stopResult = result
                 if (bufferTimerStops(result)) intervalBuffer.stop()
                 bleLog.log("capture stopped ($result, ${storedRows.get()} rows this run)")
 
                 disconnectQuietly()
             } finally {
                 finishTeardown()
+                val outcome = when (stopResult) {
+                    CaptureStopResult.CLOSED,
+                    CaptureStopResult.SESSION_GONE,
+                    CaptureStopResult.NOT_RUNNING,
+                    -> CaptureStopOutcome.CLOSED
+                    CaptureStopResult.LEFT_OPEN -> CaptureStopOutcome.LEFT_OPEN
+                }
+                stopRegistry.completeFromService(outcome, stopToken)
             }
         }
     }
@@ -516,6 +543,8 @@ class HrCaptureService : Service() {
         cancelInactivityTimer()
         connection = null
         startedSessionId = null
+        ownedCaptureGeneration = null
+        ownedStopToken = null
         storedRows.set(0)
         lifecycle.released()
         releaseWakeLock()
@@ -527,7 +556,9 @@ class HrCaptureService : Service() {
         inactivityJob = serviceScope.launch {
             delay(InactivityPolicy.TIMEOUT)
             bleLog.log("capture inactive for ${InactivityPolicy.TIMEOUT} — stopping")
-            stopCapture()
+            val token = stopRegistry.claimServiceStop(null, ownedCaptureGeneration)
+            ownedStopToken = token
+            stopCapture(token)
         }
     }
 
@@ -641,7 +672,10 @@ class HrCaptureService : Service() {
                 runCatching { runBlocking { conn.disconnect() } }
             }
         } finally {
+            val destroyedToken = ownedStopToken
+            val destroyedGen = ownedCaptureGeneration
             releaseCaptureResources()
+            stopRegistry.completeServiceDestroyed(destroyedToken, destroyedGen)
             serviceScope.cancel()
             super.onDestroy()
         }
@@ -652,6 +686,7 @@ class HrCaptureService : Service() {
         const val EXTRA_DEVICE_NAME = "hr.deviceName"
         const val EXTRA_WORKOUT_DATE = "hr.workoutDate"
         const val EXTRA_WORKOUT_SESSION_ID = "hr.workoutSessionId"
+        const val EXTRA_STOP_TOKEN = "hr.stopToken"
         const val ACTION_STOP = "dev.jtiisto.wellness.hr.action.STOP_CAPTURE"
 
         private const val WAKE_LOCK_TAG = "wellness:hr-capture"
@@ -676,7 +711,10 @@ class HrCaptureService : Service() {
             workoutSessionId?.let { putExtra(EXTRA_WORKOUT_SESSION_ID, it) }
         }
 
-        fun stopIntent(context: Context): Intent =
-            Intent(context, HrCaptureService::class.java).apply { action = ACTION_STOP }
+        fun stopIntent(context: Context, stopToken: Long? = null): Intent =
+            Intent(context, HrCaptureService::class.java).apply {
+                action = ACTION_STOP
+                stopToken?.let { putExtra(EXTRA_STOP_TOKEN, it) }
+            }
     }
 }

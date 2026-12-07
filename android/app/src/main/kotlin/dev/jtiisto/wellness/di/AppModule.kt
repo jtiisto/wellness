@@ -8,6 +8,7 @@ import dev.jtiisto.wellness.core.ble.scanner.BleScanner
 import dev.jtiisto.wellness.core.data.di.AppScope
 import dev.jtiisto.wellness.core.data.di.AppVersionName
 import dev.jtiisto.wellness.core.data.network.JournalApi
+import dev.jtiisto.wellness.hr.PendingCaptureStopRegistry
 import dev.jtiisto.wellness.hr.ServiceHrCaptureController
 import dev.jtiisto.wellness.ui.tools.StrapViewModel
 import dev.jtiisto.wellness.ui.tools.ToolsCopy
@@ -25,7 +26,18 @@ val appModule = module {
 
     // The capture service is an :app component, so this is the only module that
     // can bind the interface both it and :feature:coach start captures through.
-    single<HrCaptureController> { ServiceHrCaptureController(androidContext(), errors = get()) }
+    single {
+        PendingCaptureStopRegistry(
+            captureState = get<MutableStateFlow<HrCaptureState>>(HrCaptureStateQualifier),
+        )
+    }
+    single<HrCaptureController> {
+        ServiceHrCaptureController(
+            context = androidContext(),
+            errors = get(),
+            stopRegistry = get(),
+        )
+    }
 
     viewModel {
         ToolsViewModel(

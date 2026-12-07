@@ -43,8 +43,13 @@ val stageSharedHrGoldens by tasks.registering(Sync::class) {
     exclude("README.md")
     into(layout.buildDirectory.dir("sharedGoldens/golden/hr"))
 }
+val stageSharedAssistantGoldens by tasks.registering(Sync::class) {
+    from(layout.settingsDirectory.dir("../test/assistant/golden"))
+    exclude("README.md")
+    into(layout.buildDirectory.dir("sharedGoldens/golden/assistant"))
+}
 tasks.matching { it.name.endsWith("UnitTestJavaRes") }.configureEach {
-    dependsOn(stageSharedHrGoldens)
+    dependsOn(stageSharedHrGoldens, stageSharedAssistantGoldens)
 }
 
 dependencies {

@@ -277,6 +277,8 @@ class ShellModulesStoreTest {
             override fun observe(module: String, key: String): Flow<PayloadCacheEntity?> =
                 flow { emit(null) }
 
+            override suspend fun listKeys(module: String): List<String> =
+                storedRows.keys.filter { it.startsWith("$module|") }.map { it.removePrefix("$module|") }
             override suspend fun delete(module: String, key: String) = Unit
             override suspend fun clearModule(module: String) = Unit
         }

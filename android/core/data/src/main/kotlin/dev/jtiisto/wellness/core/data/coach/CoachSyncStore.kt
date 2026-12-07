@@ -483,6 +483,15 @@ class CoachSyncStore(
         syncMutex.withLock { }
     }
 
+    /** Alias used by `PreTurnSyncBarrier` to await any external ForceSync/Worker flight. */
+    suspend fun awaitIdle() {
+        awaitQuiescence()
+    }
+
+    /** Execute [block] while holding [syncMutex] so a dirty probe cannot overlap an external sync flight. */
+    suspend fun <T> withQuiescentLock(block: suspend () -> T): T =
+        syncMutex.withLock { block() }
+
     private suspend fun runSyncCycle(): SyncResult {
         if (!isOnline()) {
             _syncStatus.value = SyncStatus.GRAY
