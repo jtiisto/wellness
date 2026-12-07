@@ -8,7 +8,7 @@ A personal health and fitness dashboard that unifies daily habit tracking, worko
 |---|---|---|
 | Stack | Preact + Signals + HTM — no build step | Kotlin, Jetpack Compose, Room, Ktor |
 | Works offline | Yes (service worker + IndexedDB) | Yes (Room, same sync semantics) |
-| Tabs | Journal · Coach · Trends · Analysis, plus a Tools menu (force sync, data export, debug log) | The same four, plus a **Tools** tab: the menu's functions plus a server address book and HR-strap pairing |
+| Tabs | Journal · Coach · Trends · Analysis, plus a Tools menu (force sync, data export, debug log) | The same four, plus **Assistant** and **Tools** (driven dynamically by `/api/modules?client=android`, switching to a scrollable bar above five tabs; Tools adds a server address book and HR-strap pairing) |
 | Heart-rate capture | — | Yes: Garmin chest strap over BLE, uploaded to the headless HR module |
 | Visual design | Dark-theme CSS | The **Logbook** design language — paper and ink, color reserved for meaning (authority: `docs/conventions/logbook-design.md`, mirrored from the shared conventions; implementation: `android/specs/logbook-design-system.md`) |
 
@@ -28,6 +28,9 @@ Read-only progress charts — the deterministic "what happened" counterpart to i
 ### Analysis
 LLM-powered async reports. Submits structured prompts to Claude Code CLI with MCP data access; reports render as markdown with CLI execution metadata tracked per report. Enabled by default like every module; a deployment can switch it off with `WELLNESS_DISABLED_MODULES=analysis` (e.g. where Trends plus interactive Claude sessions cover the same need). The module stays maintained and tested either way.
 
+### Assistant
+Multi-turn conversational coaching and plan editing for the native Android client across local AI CLIs (`agy`, `claude`, and `codex`). Pre-turn sync attempts a bounded flush of pending Coach, Journal, and HR data before a turn starts (attaching a `sync_note` if any domain cannot flush in time). Standard turns run read-only by atomically publishing an identity-stamped `<COACH_DB_PATH>.assistant_ro_guard` file that `coach_mcp` checks fail-closed before opening `coach.db` for writes; when a response proposes plan changes, an explicit two-phase **Apply** turn runs without the read-only guard, and any settled attempt receipt with `coach_mutated: true` triggers an immediate Coach sync. Supports starter prompts, live tool-step polling, attempt-bound **Stop**, in-place **Retry**, and cross-provider conversation forking (**Continue on…** / **Apply on…**). Android-only by design (`pwa: False` in `MODULES`).
+
 ### HR (headless)
 Heart-rate ingestion from the native Android client: RR intervals off a Garmin chest strap, the set-completion toggles and cardio-guide actions that tie them to a coach workout, and the capture sessions grouping them. Four idempotent batch endpoints, so a retried upload can never double-count, and a whole-request `422` on any bad row — the client's cue to bisect the batch and quarantine the poison rows. Headless means API-only: no PWA tab, no client-side state, nothing synced back. Reading happens out of band, through a read-only CLI (`python -m hr_analysis` — DFA α1, RMSSD, duration-weighted HR and zones, work/rest bouts) and the HR MCP server. Both read **by session id only**, and a session the guide recorded a timeline for is analysed against that timeline — per-segment time in the band it asked for.
 
@@ -41,7 +44,7 @@ An on-demand trigger for the external Garmin sync, so a pull-to-refresh on Trend
 | Backend | Python, FastAPI, SQLite |
 | Frontend | Preact, Signals, HTM (no build step) |
 | State | Preact Signals + LocalForage (IndexedDB) |
-| AI | Claude Code CLI with MCP tool access |
+| AI | Claude Code, Codex, and Antigravity CLIs with MCP tool access |
 | MCP | FastMCP (Journal read-only, Coach read/write, HR read-only) |
 | Android client | Kotlin, Jetpack Compose, Room, Ktor — `android/` (see `android/CLAUDE.md`) |
 
@@ -66,7 +69,7 @@ wellness/
 ├── src/                    # FastAPI backend
 │   ├── server.py           # Main app, static file serving
 │   ├── config.py           # Module config, DB path resolution
-│   ├── modules/            # Journal, Coach, Trends, Analysis, HR, Garmin routers + shared domain
+│   ├── modules/            # Journal, Coach, Trends, Analysis, Assistant, HR, Garmin routers + shared domain
 │   └── hr_analysis/        # Heart-rate analysis CLI (python -m hr_analysis), not part of the app
 ├── public/                 # PWA frontend (no build step)
 │   ├── js/                 # Preact components per module
@@ -84,6 +87,7 @@ wellness/
 │   ├── test_*.py           # Top-level unit tests
 │   ├── journal/, coach/    # Per-module unit + integration tests
 │   ├── analysis/           # Analysis module tests
+│   ├── assistant/          # Assistant module tests + shared wire goldens
 │   ├── trends/             # Trends module tests
 │   ├── hr/                 # HR endpoints, golden payloads, analysis CLI
 │   ├── garmin/             # Garmin sync trigger (fake scripts, fake garmy DB)
@@ -132,6 +136,7 @@ Database paths are configurable per module:
 JOURNAL_DB_PATH=/custom/path/journal.db
 COACH_DB_PATH=/custom/path/coach.db
 ANALYSIS_DB_PATH=/custom/path/analysis.db
+ASSISTANT_DB_PATH=/custom/path/assistant.db
 HR_DB_PATH=/custom/path/hr.db
 ```
 

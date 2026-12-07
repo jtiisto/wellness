@@ -62,6 +62,18 @@ data class ActiveAttemptStub(
     val action: String,
     val displayText: String,
     val startedAt: String,
+    val provider: String? = null,
+    val model: String? = null,
+)
+
+data class PendingReplayInfo(
+    val clientRequestId: String,
+    val target: ReplayTarget,
+    val draftRevision: Long,
+    val stubAction: String,
+    val sourceLabel: String = "",
+    val replayDeadlineMs: Long = Long.MAX_VALUE,
+    val isExpired: Boolean = false,
 )
 
 data class AssistantState(
@@ -77,11 +89,19 @@ data class AssistantState(
     val polledThreadId: Long? = null,
     val polledAttemptId: String? = null,
     val submission: SubmissionPhase? = null,
+    val pendingReplays: List<PendingReplayInfo> = emptyList(),
+    val lastAdmittedAttemptByThread: Map<Long, String> = emptyMap(),
     val history: List<ThreadSummaryDto> = emptyList(),
     val isLoading: Boolean = true,
     val disabledError: String? = null,
     val isStalledPoll: Boolean = false,
-)
+) {
+    val pendingReplayInfo: PendingReplayInfo?
+        get() = pendingReplays.lastOrNull()
+
+    val pendingReplayTarget: ReplayTarget?
+        get() = pendingReplayInfo?.target
+}
 
 /** Logical target of an idempotent `client_request_id` submission replay (`specs/assistant.md` §3.2). */
 sealed interface ReplayTarget {
@@ -120,6 +140,53 @@ data class PendingReplaySubmission(
     val target: ReplayTarget,
     val encodedBody: String,
     val draftRevision: Long,
+    val stubAction: String = AssistantStore.ACTION_MESSAGE,
+    val stubDisplayText: String = "",
+    val stubProvider: String? = null,
+    val stubModel: String? = null,
+    val sourceLabel: String = "",
+    val replayDeadlineMs: Long = Long.MAX_VALUE,
+    val mutatedThreadId: Long? = null,
+    val sourceThreadFor404: Long? = null,
+    val canNavigateOn201: Boolean = false,
+    val onAccepted: (Long) -> Unit = {},
+) {
+    val isWriteCapable: Boolean
+        get() = stubAction == AssistantStore.ACTION_APPLY ||
+            (target as? ReplayTarget.SendMessage)?.action == AssistantStore.ACTION_APPLY ||
+            (target as? ReplayTarget.ForkThread)?.action == AssistantStore.ACTION_APPLY
+
+    fun isExpiredAt(nowMs: Long): Boolean = nowMs >= replayDeadlineMs
+
+    fun toInfo(nowMs: Long = 0L): PendingReplayInfo = PendingReplayInfo(
+        clientRequestId = clientRequestId,
+        target = target,
+        draftRevision = draftRevision,
+        stubAction = stubAction,
+        sourceLabel = sourceLabel,
+        replayDeadlineMs = replayDeadlineMs,
+        isExpired = isExpiredAt(nowMs),
+    )
+}
+
+private sealed interface ReplaySlotKey {
+    data object NewThread : ReplaySlotKey
+    data class ThreadMessage(val threadId: Long) : ReplaySlotKey
+    data class ThreadProposal(val threadId: Long, val proposalMessageId: Long?) : ReplaySlotKey
+    data class ThreadRecovery(val threadId: Long, val expectedAttemptId: String?) : ReplaySlotKey
+}
+
+private data class KnownThreadFacts(
+    val provider: String,
+    val status: String,
+    val resumable: Boolean,
+    val proposalOpen: Boolean,
+    val proposalMessageId: Long?,
+    val latestAssistantOrdinal: Int?,
+    val latestAssistantAttemptId: String?,
+    val latestAssistantStatus: String?,
+    val latestAssistantAction: String?,
+    val observedAtSeq: Long,
 )
 
 data class AcceptedAttemptRef(
@@ -174,6 +241,7 @@ class AssistantStore(
     private var pollGeneration = 0L
     private var historyLoadSeq = 0L
     private var highestPublishedHistorySeq = 0L
+    private var factObservationSeq = 0L
 
     private var polledThreadId: Long? = null
     private var polledAttemptId: String? = null
@@ -183,12 +251,16 @@ class AssistantStore(
 
     private var commandInFlight = false
     private var commandJob: Job? = null
-    private var pendingReplay: PendingReplaySubmission? = null
+    private var inFlightReplayRequestId: String? = null
+    private val pendingReplaysBySlot = linkedMapOf<ReplaySlotKey, PendingReplaySubmission>()
+    private val pendingLocalAdmissionByThread = mutableMapOf<Long, String>()
     private var unresolvedRecoveryJob: Job? = null
 
     private val mutatingCountByThread = mutableMapOf<Long, Int>()
     private val threadRevisionByThread = mutableMapOf<Long, Long>()
     private val deletedIds = mutableSetOf<Long>()
+    private val knownFactsByThread = mutableMapOf<Long, KnownThreadFacts>()
+    private val consumedProposalIdsByThread = mutableMapOf<Long, MutableSet<Long>>()
     private val acceptedAttempts = linkedMapOf<String, AcceptedAttemptRef>()
     private val terminalObservedAttemptIds = mutableSetOf<String>()
     private val syncedAttemptIds = mutableSetOf<String>()
@@ -196,9 +268,13 @@ class AssistantStore(
     private val unresolvedAttemptIds: Set<String>
         get() = acceptedAttempts.keys - terminalObservedAttemptIds
 
-    /** Read pending replay snapshot on [controlContext] for diagnostic and unit-test assertions. */
+    /** Read latest pending replay snapshot on [controlContext] for diagnostic and unit-test assertions. */
     internal suspend fun awaitPendingReplay(): PendingReplaySubmission? =
-        withContext(controlContext) { pendingReplay }
+        withContext(controlContext) { pendingReplaysBySlot.values.lastOrNull() }
+
+    /** Read all retained pending replays on [controlContext]. */
+    internal suspend fun awaitPendingReplays(): List<PendingReplaySubmission> =
+        withContext(controlContext) { pendingReplaysBySlot.values.toList() }
 
     fun start() {
         if (stopped || !lifecycleRegistered.compareAndSet(false, true)) return
@@ -275,12 +351,206 @@ class AssistantStore(
 
     // ---- Provider / model & replay invalidation ----------------------------
 
+    private fun slotKeyForTarget(target: ReplayTarget): ReplaySlotKey = when (target) {
+        is ReplayTarget.CreateThread -> ReplaySlotKey.NewThread
+        is ReplayTarget.SendMessage -> if (target.action == ACTION_APPLY) {
+            ReplaySlotKey.ThreadProposal(target.threadId, target.proposalMessageId)
+        } else {
+            ReplaySlotKey.ThreadMessage(target.threadId)
+        }
+        is ReplayTarget.RetryTurn -> ReplaySlotKey.ThreadRecovery(target.threadId, target.expectedAttemptId)
+        is ReplayTarget.ForkThread -> when (target.action) {
+            ACTION_APPLY -> ReplaySlotKey.ThreadProposal(target.sourceThreadId, target.proposalMessageId)
+            ACTION_RECOVER -> ReplaySlotKey.ThreadRecovery(target.sourceThreadId, target.expectedAttemptId)
+            else -> ReplaySlotKey.ThreadMessage(target.sourceThreadId)
+        }
+    }
+
+    private fun isProtectedAmbiguousSlot(slot: ReplaySlotKey, existing: PendingReplaySubmission): Boolean =
+        existing.isWriteCapable || slot is ReplaySlotKey.ThreadRecovery || slot is ReplaySlotKey.ThreadProposal
+
+    private fun threadLabelOrFallback(threadId: Long): String {
+        val viewingTitle = _state.value.viewingThread
+            ?.takeIf { it.id == threadId }
+            ?.title
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        if (viewingTitle != null) return viewingTitle
+        val historyTitle = _state.value.history
+            .firstOrNull { it.id == threadId }
+            ?.title
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+        return historyTitle ?: "Conversation #$threadId"
+    }
+
+    private fun resolveSourceLabelForTarget(target: ReplayTarget, displayTextFallback: String): String =
+        when (target) {
+            is ReplayTarget.CreateThread -> {
+                val starterLabel = target.starterId?.let { id ->
+                    _state.value.starters.firstOrNull { it.id == id }?.label
+                }?.trim()?.takeIf { it.isNotEmpty() }
+                val promptSnippet = target.message?.trim()?.takeIf { it.isNotEmpty() }?.take(36)
+                starterLabel ?: promptSnippet ?: displayTextFallback.ifBlank { "New conversation" }
+            }
+            is ReplayTarget.SendMessage -> threadLabelOrFallback(target.threadId)
+            is ReplayTarget.RetryTurn -> threadLabelOrFallback(target.threadId)
+            is ReplayTarget.ForkThread -> threadLabelOrFallback(target.sourceThreadId)
+        }
+
+    private fun syncPendingReplaysToState() {
+        val now = elapsedRealtime()
+        val nextList = pendingReplaysBySlot.values.map { it.toInfo(now) }
+        if (_state.value.pendingReplays != nextList) {
+            _state.update { it.copy(pendingReplays = nextList) }
+        }
+    }
+
+    private fun putPendingReplay(slot: ReplaySlotKey, next: PendingReplaySubmission) {
+        pendingReplaysBySlot.remove(slot)
+        pendingReplaysBySlot[slot] = next
+        syncPendingReplaysToState()
+    }
+
+    private fun removePendingReplay(slot: ReplaySlotKey) {
+        if (pendingReplaysBySlot.remove(slot) != null) {
+            syncPendingReplaysToState()
+        }
+    }
+
+    /**
+     * Authoritative source-thread deletion removes only in-place (`SendMessage`,
+     * `RetryTurn`) replays targeting [threadId], preserving any dispatched
+     * [ReplayTarget.ForkThread] entry because the server's dedup table resolves
+     * an already-accepted independent fork before checking source existence (`M4-R3-07`).
+     */
+    private fun removePendingReplaysForDeletedThread(threadId: Long) {
+        val changed = pendingReplaysBySlot.entries.removeAll { (_, submission) ->
+            submission.clientRequestId != inFlightReplayRequestId &&
+                when (val t = submission.target) {
+                    is ReplayTarget.SendMessage -> t.threadId == threadId
+                    is ReplayTarget.RetryTurn -> t.threadId == threadId
+                    is ReplayTarget.CreateThread,
+                    is ReplayTarget.ForkThread,
+                    -> false
+                }
+        }
+        if (changed) {
+            syncPendingReplaysToState()
+        }
+    }
+
+    private fun clearAllPendingReplays() {
+        val changed = pendingReplaysBySlot.entries.removeAll { (_, sub) ->
+            sub.clientRequestId != inFlightReplayRequestId
+        }
+        if (changed) {
+            syncPendingReplaysToState()
+        }
+    }
+
     fun invalidatePendingReplay() {
         if (stopped) return
         control.launch {
-            pendingReplay = null
+            clearAllPendingReplays()
         }
     }
+
+    /**
+     * Scoped replay invalidation for `NEW_THREAD` draft/starter/provider changes:
+     * clears only a non-write-capable [ReplaySlotKey.NewThread] replay, never
+     * discarding an existing thread's retained replay.
+     */
+    fun invalidatePendingReplayForNewThread() {
+        if (stopped) return
+        control.launch {
+            val cur = pendingReplaysBySlot[ReplaySlotKey.NewThread] ?: return@launch
+            if (!cur.isWriteCapable) {
+                removePendingReplay(ReplaySlotKey.NewThread)
+            }
+        }
+    }
+
+    /**
+     * Scoped replay invalidation for edits to [threadId]'s draft: clears only a
+     * non-write-capable draft-bearing replay in [ReplaySlotKey.ThreadMessage],
+     * preserving write-capable replays, recoveries, and any other thread's or
+     * `NEW_THREAD`'s retained replay.
+     */
+    fun invalidatePendingReplayForThreadDraft(threadId: Long) {
+        if (stopped) return
+        control.launch {
+            val slot = ReplaySlotKey.ThreadMessage(threadId)
+            val cur = pendingReplaysBySlot[slot] ?: return@launch
+            if (!cur.isWriteCapable) {
+                removePendingReplay(slot)
+            }
+        }
+    }
+
+    fun discardPendingReplay(clientRequestId: String) {
+        if (stopped) return
+        control.launch {
+            if (inFlightReplayRequestId == clientRequestId) return@launch
+            val matchedKey = pendingReplaysBySlot.entries
+                .firstOrNull { it.value.clientRequestId == clientRequestId }
+                ?.key ?: return@launch
+            removePendingReplay(matchedKey)
+        }
+    }
+
+    /**
+     * Explicit retry of a retained ambiguous submission keyed by [clientRequestId]:
+     * sends ONLY the retained `encodedBody` without re-running `PreTurnSyncBarrier`
+     * or fresh-launch UI guards (provided the monotonic replay window has not expired),
+     * and clears only the original draft owner on `201` iff its revision still matches.
+     */
+    fun retryPendingReplay(clientRequestId: String) {
+        if (stopped) return
+        control.launch {
+            if (stopped || commandInFlight) return@launch
+            val retained = pendingReplaysBySlot.values
+                .firstOrNull { it.clientRequestId == clientRequestId } ?: return@launch
+            if (retained.isExpiredAt(elapsedRealtime())) {
+                syncPendingReplaysToState()
+                events.post(
+                    AssistantEvent.ErrorNotice(
+                        "Replay window expired — check History before discarding.",
+                    ),
+                )
+                return@launch
+            }
+            if (retained.canNavigateOn201) {
+                viewIntentGeneration += 1
+            }
+            val launchGen = viewIntentGeneration
+            launchTurnCommand(
+                target = retained.target,
+                draftRevision = retained.draftRevision,
+                mutatedThreadId = retained.mutatedThreadId,
+                sourceThreadFor404 = retained.sourceThreadFor404,
+                canNavigateOn201 = retained.canNavigateOn201,
+                launchGen = launchGen,
+                stubAction = retained.stubAction,
+                stubDisplayText = retained.stubDisplayText,
+                stubProvider = retained.stubProvider,
+                stubModel = retained.stubModel,
+                validateKnownState = false,
+                forceExactReplayId = clientRequestId,
+                encodeRequest = { _, _ -> retained.encodedBody },
+                dispatchRaw = { body -> dispatchRawForTarget(retained.target, body) },
+                onAccepted = retained.onAccepted,
+            )
+        }
+    }
+
+    private suspend fun dispatchRawForTarget(target: ReplayTarget, encodedBody: String): TurnAdmissionResponseDto =
+        when (target) {
+            is ReplayTarget.CreateThread -> repository.createThreadRaw(encodedBody)
+            is ReplayTarget.SendMessage -> repository.sendMessageRaw(target.threadId, encodedBody)
+            is ReplayTarget.RetryTurn -> repository.retryTurnRaw(target.threadId, encodedBody)
+            is ReplayTarget.ForkThread -> repository.forkThreadRaw(target.sourceThreadId, encodedBody)
+        }
 
     fun selectProvider(providerId: String) {
         if (stopped) return
@@ -288,8 +558,12 @@ class AssistantStore(
             val cfg = _state.value.config
             val provider = cfg?.providers?.firstOrNull { it.id == providerId }
             if (provider != null && !provider.available) return@launch
+            if (_state.value.selectedProvider == providerId) return@launch
             val nextModel = resolveModelForProvider(provider, preferredModel = null)
-            pendingReplay = null
+            val curReplay = pendingReplaysBySlot[ReplaySlotKey.NewThread]
+            if (curReplay != null && !curReplay.isWriteCapable) {
+                removePendingReplay(ReplaySlotKey.NewThread)
+            }
             _state.update {
                 it.copy(selectedProvider = providerId, selectedModel = nextModel)
             }
@@ -300,7 +574,11 @@ class AssistantStore(
     fun selectModel(modelId: String?) {
         if (stopped) return
         control.launch {
-            pendingReplay = null
+            if (_state.value.selectedModel == modelId) return@launch
+            val curReplay = pendingReplaysBySlot[ReplaySlotKey.NewThread]
+            if (curReplay != null && !curReplay.isWriteCapable) {
+                removePendingReplay(ReplaySlotKey.NewThread)
+            }
             _state.update { it.copy(selectedModel = modelId) }
             persistUiPrefsAsync(_state.value.selectedProvider, modelId)
         }
@@ -400,6 +678,7 @@ class AssistantStore(
     ) {
         val observedTuple = currentPollTuple()
         val revAtStart = threadRevision(id)
+        val fetchFactSeq = ++factObservationSeq
 
         val readResult = try {
             repository.openThreadRead(id)
@@ -430,7 +709,7 @@ class AssistantStore(
         var rejectedByRevision = false
         when (readResult) {
             is OpenThreadReadResult.Live -> {
-                val snapshot = readResult.detail
+                val snapshot = sanitizeDetailConsumedProposals(readResult.detail)
                 val isTerminal = TurnStatus.fromWire(snapshot.status).isTerminal
                 if (!isTerminal) {
                     val latest = snapshot.messages.lastOrNull { it.role == "assistant" }
@@ -473,6 +752,8 @@ class AssistantStore(
                     }
                     if (!adopted && polledThreadId != id) {
                         if (openGeneration == capturedOpenGen && isThreadCleanAtRev(id, revAtStart)) {
+                            bumpRevision(id)
+                            recordKnownLiveThreadFacts(snapshot, fetchFactSeq)
                             _state.update { cur ->
                                 val show = cur.view == AssistantView.THREAD && cur.selectedThreadId == id
                                 cur.copy(
@@ -515,10 +796,11 @@ class AssistantStore(
                     polledThreadId != id &&
                     isThreadCleanAtRev(id, revAtStart)
                 ) {
+                    val cleanCached = sanitizeDetailConsumedProposals(readResult.detail)
                     _state.update { cur ->
                         val show = cur.view == AssistantView.THREAD && cur.selectedThreadId == id
                         cur.copy(
-                            viewingThread = if (show) readResult.detail else cur.viewingThread,
+                            viewingThread = if (show) cleanCached else cur.viewingThread,
                             viewingIsStaleCache = if (show) true else cur.viewingIsStaleCache,
                         )
                     }
@@ -556,7 +838,6 @@ class AssistantStore(
             val job = commandJob
             commandJob = null
             commandInFlight = false
-            pendingReplay = null
             _state.update { it.copy(submission = null) }
             job?.cancel()
         }
@@ -568,6 +849,7 @@ class AssistantStore(
         providerOverride: String? = null,
         modelOverride: String? = null,
         draftRevision: Long = 0L,
+        validateKnownState: Boolean = false,
         onAccepted: (Long) -> Unit = {},
     ) {
         if (stopped) return
@@ -596,6 +878,9 @@ class AssistantStore(
                 launchGen = launchGen,
                 stubAction = ACTION_MESSAGE,
                 stubDisplayText = displayText,
+                stubProvider = provider,
+                stubModel = model,
+                validateKnownState = validateKnownState,
                 encodeRequest = { reqId, syncNote ->
                     repository.encodeCreateThread(
                         CreateThreadRequestDto(
@@ -620,6 +905,7 @@ class AssistantStore(
         action: String = ACTION_MESSAGE,
         proposalMessageId: Long? = null,
         draftRevision: Long = 0L,
+        validateKnownState: Boolean = false,
         onAccepted: (Long) -> Unit = {},
     ) {
         if (stopped) return
@@ -634,6 +920,7 @@ class AssistantStore(
                 message = normalizedMessage,
             )
             val displayText = normalizedMessage ?: if (action == ACTION_APPLY) "Apply proposed changes" else ""
+            val currentViewing = _state.value.viewingThread?.takeIf { it.id == threadId }
 
             launchTurnCommand(
                 target = target,
@@ -643,6 +930,9 @@ class AssistantStore(
                 launchGen = launchGen,
                 stubAction = action,
                 stubDisplayText = displayText,
+                stubProvider = currentViewing?.provider,
+                stubModel = currentViewing?.model,
+                validateKnownState = validateKnownState,
                 encodeRequest = { reqId, syncNote ->
                     repository.encodePostMessage(
                         PostMessageRequestDto(
@@ -663,6 +953,8 @@ class AssistantStore(
     fun retryTurn(
         threadId: Long,
         expectedAttemptId: String,
+        knownSourceAction: String? = null,
+        validateKnownState: Boolean = false,
     ) {
         if (stopped) return
         control.launch {
@@ -672,11 +964,12 @@ class AssistantStore(
                 threadId = threadId,
                 expectedAttemptId = expectedAttemptId,
             )
-            val failedMsg = _state.value.viewingThread
-                ?.takeIf { it.id == threadId }
-                ?.messages
-                ?.lastOrNull { it.attemptId == expectedAttemptId }
-            val stubAction = failedMsg?.action ?: ACTION_MESSAGE
+            val currentViewing = _state.value.viewingThread?.takeIf { it.id == threadId }
+            val stubAction = resolveRecoveredAttemptAction(
+                threadId = threadId,
+                expectedAttemptId = expectedAttemptId,
+                knownSourceAction = knownSourceAction,
+            )
 
             launchTurnCommand(
                 target = target,
@@ -686,6 +979,9 @@ class AssistantStore(
                 launchGen = launchGen,
                 stubAction = stubAction,
                 stubDisplayText = "Retrying turn…",
+                stubProvider = currentViewing?.provider,
+                stubModel = currentViewing?.model,
+                validateKnownState = validateKnownState,
                 encodeRequest = { reqId, syncNote ->
                     repository.encodeRetryTurn(
                         RetryTurnRequestDto(
@@ -708,8 +1004,10 @@ class AssistantStore(
         action: String,
         proposalMessageId: Long? = null,
         expectedAttemptId: String? = null,
+        knownSourceAction: String? = null,
         message: String? = null,
         draftRevision: Long = 0L,
+        validateKnownState: Boolean = false,
         onAccepted: (Long) -> Unit = {},
     ) {
         if (stopped) return
@@ -727,7 +1025,15 @@ class AssistantStore(
                 expectedAttemptId = expectedAttemptId,
                 message = normalizedMessage,
             )
-            val stubAction = if (action == ACTION_APPLY) ACTION_APPLY else ACTION_MESSAGE
+            val stubAction = when (action) {
+                ACTION_APPLY -> ACTION_APPLY
+                ACTION_RECOVER -> resolveRecoveredAttemptAction(
+                    threadId = sourceThreadId,
+                    expectedAttemptId = expectedAttemptId,
+                    knownSourceAction = knownSourceAction,
+                )
+                else -> ACTION_MESSAGE
+            }
             val displayText = normalizedMessage ?: when (action) {
                 ACTION_APPLY -> "Apply proposed changes"
                 ACTION_RECOVER -> "Recover failed turn"
@@ -743,6 +1049,9 @@ class AssistantStore(
                 launchGen = launchGen,
                 stubAction = stubAction,
                 stubDisplayText = displayText,
+                stubProvider = provider,
+                stubModel = model,
+                validateKnownState = validateKnownState,
                 encodeRequest = { reqId, syncNote ->
                     repository.encodeForkThread(
                         ForkThreadRequestDto(
@@ -763,6 +1072,227 @@ class AssistantStore(
         }
     }
 
+    private fun resolveRecoveredAttemptAction(
+        threadId: Long,
+        expectedAttemptId: String?,
+        knownSourceAction: String?,
+    ): String {
+        if (knownSourceAction == ACTION_APPLY || knownSourceAction == ACTION_MESSAGE) {
+            return knownSourceAction
+        }
+        val liveMatch = _state.value.viewingThread
+            ?.takeIf { it.id == threadId && !_state.value.viewingIsStaleCache }
+            ?.messages
+            ?.lastOrNull { it.attemptId == expectedAttemptId }
+        if (liveMatch != null) {
+            return if (liveMatch.action == ACTION_APPLY) ACTION_APPLY else ACTION_MESSAGE
+        }
+        val cachedFactsAction = knownFactsByThread[threadId]
+            ?.takeIf { expectedAttemptId != null && it.latestAssistantAttemptId == expectedAttemptId }
+            ?.latestAssistantAction
+        if (cachedFactsAction == ACTION_APPLY || cachedFactsAction == ACTION_MESSAGE) {
+            return cachedFactsAction
+        }
+        // Fail safe to the partial-write warning when the source action is unknown (`M4-R2-03`).
+        return ACTION_APPLY
+    }
+
+    private fun sanitizeDetailConsumedProposals(detail: ThreadDetailDto): ThreadDetailDto {
+        val consumed = consumedProposalIdsByThread[detail.id] ?: return detail
+        val propId = detail.proposalMessageId ?: return detail
+        return if (propId in consumed) {
+            detail.copy(proposalOpen = false, proposalMessageId = null)
+        } else {
+            detail
+        }
+    }
+
+    private fun recordKnownLiveThreadFacts(
+        snapshot: ThreadDetailDto,
+        observedAtSeq: Long = ++factObservationSeq,
+    ) {
+        val clean = sanitizeDetailConsumedProposals(snapshot)
+        val existing = knownFactsByThread[clean.id]
+        if (existing != null && observedAtSeq < existing.observedAtSeq) return
+        val tail = clean.messages.lastOrNull { it.role == "assistant" }
+        knownFactsByThread[clean.id] = KnownThreadFacts(
+            provider = clean.provider,
+            status = clean.status,
+            resumable = clean.resumable,
+            proposalOpen = clean.proposalOpen && clean.proposalMessageId != null,
+            proposalMessageId = clean.proposalMessageId,
+            latestAssistantOrdinal = tail?.ordinal,
+            latestAssistantAttemptId = tail?.attemptId,
+            latestAssistantStatus = tail?.status,
+            latestAssistantAction = tail?.action,
+            observedAtSeq = observedAtSeq,
+        )
+    }
+
+    private fun reconcileKnownFactsWithLiveHistory(
+        liveRows: List<ThreadSummaryDto>,
+        historyFactSeq: Long,
+    ) {
+        val byId = liveRows.associateBy { it.id }
+        for ((threadId, existing) in knownFactsByThread.toMap()) {
+            if (historyFactSeq <= existing.observedAtSeq) continue
+            val row = byId[threadId]
+            if (row == null) {
+                if (polledThreadId != threadId) {
+                    knownFactsByThread.remove(threadId)
+                }
+                continue
+            }
+            val effectivePropId = row.proposalMessageId
+                ?.takeUnless { consumedProposalIdsByThread[threadId]?.contains(it) == true }
+            val effectivePropOpen = row.proposalOpen && effectivePropId != null
+            val summaryContradicts = row.status != existing.status ||
+                row.resumable != existing.resumable ||
+                effectivePropOpen != existing.proposalOpen ||
+                effectivePropId != existing.proposalMessageId
+            if (summaryContradicts) {
+                val keepAttemptFacts = row.status == existing.status
+                knownFactsByThread[threadId] = existing.copy(
+                    provider = row.provider,
+                    status = row.status,
+                    resumable = row.resumable,
+                    proposalOpen = effectivePropOpen,
+                    proposalMessageId = effectivePropId,
+                    latestAssistantAttemptId = existing.latestAssistantAttemptId.takeIf { keepAttemptFacts },
+                    latestAssistantStatus = existing.latestAssistantStatus.takeIf { keepAttemptFacts },
+                    latestAssistantAction = existing.latestAssistantAction.takeIf { keepAttemptFacts },
+                    observedAtSeq = historyFactSeq,
+                )
+            }
+        }
+    }
+
+    private fun currentLiveOrKnownFacts(threadId: Long): KnownThreadFacts? {
+        knownFactsByThread[threadId]?.let { return it }
+        val cur = _state.value
+        val vt = cur.viewingThread?.takeIf { it.id == threadId && !cur.viewingIsStaleCache }
+        if (vt != null) {
+            recordKnownLiveThreadFacts(vt)
+        }
+        return knownFactsByThread[threadId]
+    }
+
+    private fun isProviderUsableForKnownState(config: AssistantConfigDto?, providerId: String?): Boolean {
+        if (providerId == null) return false
+        if (config == null) return true
+        return config.providers.firstOrNull { it.id == providerId }?.available ?: true
+    }
+
+    private fun isFreshKnownStateValidOnControl(target: ReplayTarget): Boolean {
+        val cur = _state.value
+        if (polledThreadId != null && !cur.isStalledPoll) return false
+        val slot = slotKeyForTarget(target)
+        val slotExisting = pendingReplaysBySlot[slot]
+        if (slotExisting != null && isProtectedAmbiguousSlot(slot, slotExisting)) return false
+
+        return when (target) {
+            is ReplayTarget.CreateThread -> {
+                val cfg = cur.config
+                if (cfg != null) {
+                    target.provider != null &&
+                        cfg.providers.firstOrNull { it.id == target.provider }?.available == true
+                } else {
+                    true
+                }
+            }
+            is ReplayTarget.SendMessage -> {
+                if (target.threadId in deletedIds || mutatingCount(target.threadId) > 0) return false
+                if (polledThreadId == target.threadId || cur.activeStub?.threadId == target.threadId) return false
+                val facts = currentLiveOrKnownFacts(target.threadId) ?: return false
+                if (!TurnStatus.fromWire(facts.status).isTerminal || !facts.resumable) return false
+                if (!isProviderUsableForKnownState(cur.config, facts.provider)) return false
+                if (target.action == ACTION_APPLY &&
+                    (!facts.proposalOpen || facts.proposalMessageId != target.proposalMessageId)
+                ) {
+                    return false
+                }
+                true
+            }
+            is ReplayTarget.RetryTurn -> {
+                if (target.threadId in deletedIds || mutatingCount(target.threadId) > 0) return false
+                if (polledThreadId == target.threadId || cur.activeStub?.threadId == target.threadId) return false
+                val facts = currentLiveOrKnownFacts(target.threadId) ?: return false
+                if (!TurnStatus.fromWire(facts.status).isTerminal) return false
+                if (!isProviderUsableForKnownState(cur.config, facts.provider)) return false
+                if (facts.latestAssistantAttemptId != target.expectedAttemptId ||
+                    facts.latestAssistantStatus != "failed"
+                ) {
+                    return false
+                }
+                if ((facts.latestAssistantOrdinal ?: 0) >= 3 && !facts.resumable) return false
+                true
+            }
+            is ReplayTarget.ForkThread -> {
+                if (target.sourceThreadId in deletedIds || mutatingCount(target.sourceThreadId) > 0) return false
+                if (polledThreadId == target.sourceThreadId || cur.activeStub?.threadId == target.sourceThreadId) {
+                    return false
+                }
+                val cfg = cur.config
+                if (cfg != null && cfg.providers.firstOrNull { it.id == target.provider }?.available != true) {
+                    return false
+                }
+                val facts = currentLiveOrKnownFacts(target.sourceThreadId) ?: return false
+                if (!TurnStatus.fromWire(facts.status).isTerminal) return false
+                if (target.action == ACTION_APPLY &&
+                    (!facts.proposalOpen || facts.proposalMessageId != target.proposalMessageId)
+                ) {
+                    return false
+                }
+                if (target.action == ACTION_RECOVER &&
+                    (facts.latestAssistantAttemptId != target.expectedAttemptId ||
+                        (facts.latestAssistantStatus != "failed" && facts.latestAssistantStatus != "cancelled"))
+                ) {
+                    return false
+                }
+                true
+            }
+        }
+    }
+
+    private fun markConsumedProposalOnThread(threadId: Long, consumedProposalId: Long?) {
+        if (consumedProposalId == null) return
+        consumedProposalIdsByThread.getOrPut(threadId) { mutableSetOf() }.add(consumedProposalId)
+        knownFactsByThread[threadId]?.let { existing ->
+            if (existing.proposalMessageId == consumedProposalId) {
+                knownFactsByThread[threadId] = existing.copy(
+                    proposalOpen = false,
+                    proposalMessageId = null,
+                )
+            }
+        }
+        bumpRevision(threadId)
+        _state.update { cur ->
+            val updatedViewing = cur.viewingThread?.let { vt ->
+                if (vt.id == threadId && vt.proposalMessageId == consumedProposalId) {
+                    vt.copy(proposalOpen = false, proposalMessageId = null)
+                } else {
+                    vt
+                }
+            }
+            val updatedHistory = cur.history.map { row ->
+                if (row.id == threadId &&
+                    (row.proposalMessageId == null || row.proposalMessageId == consumedProposalId)
+                ) {
+                    row.copy(proposalOpen = false, proposalMessageId = null)
+                } else {
+                    row
+                }
+            }
+            cur.copy(
+                viewingThread = updatedViewing,
+                history = updatedHistory,
+            )
+        }
+        control.launch {
+            repository.markProposalConsumedInCache(threadId, consumedProposalId)
+        }
+    }
+
     private fun launchTurnCommand(
         target: ReplayTarget,
         draftRevision: Long,
@@ -772,6 +1302,10 @@ class AssistantStore(
         launchGen: Long,
         stubAction: String,
         stubDisplayText: String,
+        stubProvider: String? = null,
+        stubModel: String? = null,
+        validateKnownState: Boolean = false,
+        forceExactReplayId: String? = null,
         encodeRequest: (clientRequestId: String, syncNote: String?) -> String,
         dispatchRaw: suspend (encodedJsonBody: String) -> TurnAdmissionResponseDto,
         onAccepted: (Long) -> Unit,
@@ -781,83 +1315,202 @@ class AssistantStore(
             val myJob = currentCoroutineContext()[Job]
             var enteredMutation = false
             var deferredFailure: Throwable? = null
+            var activeSlot: ReplaySlotKey = slotKeyForTarget(target)
+            var dispatchedSubmission: PendingReplaySubmission? = null
             try {
-                val existingReplay = pendingReplay
-                val replayMatch = existingReplay != null &&
-                    existingReplay.target == target &&
-                    existingReplay.draftRevision == draftRevision
+                try {
+                    val nowAtStart = elapsedRealtime()
+                    val matchedEntry: Pair<ReplaySlotKey, PendingReplaySubmission>? = if (forceExactReplayId != null) {
+                        pendingReplaysBySlot.entries
+                            .firstOrNull { it.value.clientRequestId == forceExactReplayId }
+                            ?.let { it.key to it.value }
+                    } else {
+                        val slotCandidate = pendingReplaysBySlot[activeSlot]
+                        if (slotCandidate != null &&
+                            slotCandidate.target == target &&
+                            slotCandidate.draftRevision == draftRevision
+                        ) {
+                            activeSlot to slotCandidate
+                        } else {
+                            null
+                        }
+                    }
+                    if (forceExactReplayId != null && matchedEntry == null) {
+                        return@launch
+                    }
 
-                val encodedBody = if (replayMatch) {
-                    existingReplay.encodedBody
-                } else {
-                    pendingReplay = null
-                    _state.update { it.copy(submission = SubmissionPhase.SyncingPreTurn()) }
-                    val syncNote = barrier.run()
-                    val reqId = newClientRequestId()
-                    val encoded = encodeRequest(reqId, syncNote)
-                    pendingReplay = PendingReplaySubmission(
-                        clientRequestId = reqId,
-                        target = target,
-                        encodedBody = encoded,
-                        draftRevision = draftRevision,
-                    )
-                    encoded
-                }
+                    val candidateSub = matchedEntry?.second
+                    if (candidateSub != null && candidateSub.isExpiredAt(nowAtStart)) {
+                        val candidateSlot = matchedEntry.first
+                        if (forceExactReplayId != null || isProtectedAmbiguousSlot(candidateSlot, candidateSub)) {
+                            syncPendingReplaysToState()
+                            events.post(
+                                AssistantEvent.ErrorNotice(
+                                    "Replay window expired — check History before discarding.",
+                                ),
+                            )
+                            return@launch
+                        }
+                        // Unprotected read-only replay expired: drop stale ID and run fresh launch!
+                        removePendingReplay(candidateSlot)
+                    }
 
-                _state.update { it.copy(submission = SubmissionPhase.Posting()) }
-                if (mutatedThreadId != null) {
-                    enterThreadMutation(mutatedThreadId)
-                    enteredMutation = true
-                }
+                    val usableMatch = matchedEntry?.takeUnless { it.second.isExpiredAt(nowAtStart) }
+                    if (usableMatch != null) {
+                        activeSlot = usableMatch.first
+                    } else {
+                        val conflictingSlotReplay = pendingReplaysBySlot[activeSlot]
+                        if (conflictingSlotReplay != null && isProtectedAmbiguousSlot(activeSlot, conflictingSlotReplay)) {
+                            syncPendingReplaysToState()
+                            events.post(
+                                AssistantEvent.ErrorNotice(
+                                    if (conflictingSlotReplay.isExpiredAt(nowAtStart)) {
+                                        "Replay window expired — check History before discarding."
+                                    } else {
+                                        "Unconfirmed submission pending — retry or discard it before changing target."
+                                    },
+                                ),
+                            )
+                            return@launch
+                        }
+                    }
+                    val existingReplay = usableMatch?.second
 
-                val admission: TurnAdmissionResponseDto? = try {
-                    dispatchRaw(encodedBody)
-                } catch (cancellation: CancellationException) {
-                    throw cancellation
-                } catch (_: ServerSessionClosedException) {
-                    // Silent terminal teardown during server switch.
-                    return@launch
-                } catch (error: Throwable) {
-                    deferredFailure = error
-                    null
-                }
+                    val effectiveDraftRevision = existingReplay?.draftRevision ?: draftRevision
+                    val effectiveOnAccepted = existingReplay?.onAccepted ?: onAccepted
+                    val effectiveStubAction = existingReplay?.stubAction ?: stubAction
+                    val effectiveStubDisplayText = existingReplay?.stubDisplayText?.ifEmpty { stubDisplayText }
+                        ?: stubDisplayText
+                    val effectiveStubProvider = existingReplay?.stubProvider ?: stubProvider
+                    val effectiveStubModel = existingReplay?.stubModel ?: stubModel
 
-                if (admission != null) {
-                    // Clear mutation count BEFORE handling admission so revision checks see count == 0.
+                    val encodedBody = if (existingReplay != null) {
+                        dispatchedSubmission = existingReplay
+                        inFlightReplayRequestId = existingReplay.clientRequestId
+                        existingReplay.encodedBody
+                    } else {
+                        if (validateKnownState && !isFreshKnownStateValidOnControl(target)) {
+                            return@launch
+                        }
+                        removePendingReplay(activeSlot)
+                        val capturedSourceLabel = resolveSourceLabelForTarget(target, effectiveStubDisplayText)
+                        _state.update { it.copy(submission = SubmissionPhase.SyncingPreTurn()) }
+                        val syncNote = barrier.run()
+                        val postBarrierConflict = pendingReplaysBySlot[activeSlot]
+                        if (postBarrierConflict != null && isProtectedAmbiguousSlot(activeSlot, postBarrierConflict)) {
+                            return@launch
+                        }
+                        if (validateKnownState && !isFreshKnownStateValidOnControl(target)) {
+                            return@launch
+                        }
+                        val reqId = newClientRequestId()
+                        val encoded = encodeRequest(reqId, syncNote)
+                        val createdSubmission = PendingReplaySubmission(
+                            clientRequestId = reqId,
+                            target = target,
+                            encodedBody = encoded,
+                            draftRevision = draftRevision,
+                            stubAction = effectiveStubAction,
+                            stubDisplayText = effectiveStubDisplayText,
+                            stubProvider = effectiveStubProvider,
+                            stubModel = effectiveStubModel,
+                            sourceLabel = capturedSourceLabel,
+                            replayDeadlineMs = elapsedRealtime() + REPLAY_MAX_AGE_MS,
+                            mutatedThreadId = mutatedThreadId,
+                            sourceThreadFor404 = sourceThreadFor404,
+                            canNavigateOn201 = canNavigateOn201,
+                            onAccepted = onAccepted,
+                        )
+                        dispatchedSubmission = createdSubmission
+                        inFlightReplayRequestId = reqId
+                        putPendingReplay(activeSlot, createdSubmission)
+                        encoded
+                    }
+
+                    _state.update { it.copy(submission = SubmissionPhase.Posting()) }
+                    if (mutatedThreadId != null) {
+                        enterThreadMutation(mutatedThreadId)
+                        enteredMutation = true
+                    }
+
+                    val admission: TurnAdmissionResponseDto? = try {
+                        dispatchRaw(encodedBody)
+                    } catch (cancellation: CancellationException) {
+                        throw cancellation
+                    } catch (_: ServerSessionClosedException) {
+                        // Silent terminal teardown during server switch.
+                        return@launch
+                    } catch (error: Throwable) {
+                        deferredFailure = error
+                        null
+                    }
+
+                    if (admission != null) {
+                        // Clear mutation count BEFORE handling admission so revision checks see count == 0.
+                        if (enteredMutation && mutatedThreadId != null) {
+                            exitThreadMutation(mutatedThreadId)
+                            enteredMutation = false
+                        }
+                        removePendingReplay(activeSlot)
+                        if (target is ReplayTarget.SendMessage && target.action == ACTION_APPLY) {
+                            markConsumedProposalOnThread(
+                                threadId = target.threadId,
+                                consumedProposalId = target.proposalMessageId,
+                            )
+                        } else if (target is ReplayTarget.ForkThread && target.action == ACTION_APPLY) {
+                            markConsumedProposalOnThread(
+                                threadId = target.sourceThreadId,
+                                consumedProposalId = target.proposalMessageId,
+                            )
+                        }
+                        effectiveOnAccepted(effectiveDraftRevision)
+                        onTurnAccepted(
+                            admission = admission,
+                            stubAction = effectiveStubAction,
+                            stubDisplayText = effectiveStubDisplayText,
+                            stubProvider = effectiveStubProvider,
+                            stubModel = effectiveStubModel,
+                            canNavigate = canNavigateOn201,
+                            capturedIntentGen = launchGen,
+                        )
+                        if (target is ReplayTarget.ForkThread &&
+                            target.action == ACTION_APPLY &&
+                            target.sourceThreadId !in deletedIds &&
+                            polledThreadId != target.sourceThreadId
+                        ) {
+                            control.launch {
+                                refreshUnpolledThreadSnapshot(target.sourceThreadId)
+                            }
+                        }
+                    }
+                } finally {
                     if (enteredMutation && mutatedThreadId != null) {
                         exitThreadMutation(mutatedThreadId)
-                        enteredMutation = false
                     }
-                    pendingReplay = null
-                    onAccepted(draftRevision)
-                    onTurnAccepted(
-                        admission = admission,
-                        stubAction = stubAction,
-                        stubDisplayText = stubDisplayText,
-                        canNavigate = canNavigateOn201,
-                        capturedIntentGen = launchGen,
+                    if (myJob != null && myJob === commandJob) {
+                        commandJob = null
+                        commandInFlight = false
+                        _state.update { it.copy(submission = null) }
+                    }
+                }
+
+                // Handle HTTP/network failure AFTER `finally` has exited `mutatingCountByThread`
+                // so same-thread `409 busy` and `409` conflict refreshes never collide with our own mutation count!
+                val failure = deferredFailure
+                if (failure != null && !stopped) {
+                    handleLaunchFailure(
+                        error = failure,
+                        slot = activeSlot,
+                        dispatchedSubmission = dispatchedSubmission,
+                        sourceThreadFor404 = sourceThreadFor404,
+                        launchGen = launchGen,
                     )
                 }
             } finally {
-                if (enteredMutation && mutatedThreadId != null) {
-                    exitThreadMutation(mutatedThreadId)
+                val finishedId = dispatchedSubmission?.clientRequestId
+                if (finishedId != null && inFlightReplayRequestId == finishedId) {
+                    inFlightReplayRequestId = null
                 }
-                if (myJob != null && myJob === commandJob) {
-                    commandJob = null
-                    commandInFlight = false
-                    _state.update { it.copy(submission = null) }
-                }
-            }
-
-            // Handle HTTP/network failure AFTER `finally` has exited `mutatingCountByThread`
-            // so same-thread `409 busy` and `409` conflict refreshes never collide with our own mutation count!
-            val failure = deferredFailure
-            if (failure != null && !stopped) {
-                handleLaunchFailure(
-                    error = failure,
-                    sourceThreadFor404 = sourceThreadFor404,
-                    launchGen = launchGen,
-                )
             }
         }
         commandJob = job
@@ -865,25 +1518,30 @@ class AssistantStore(
 
     private suspend fun handleLaunchFailure(
         error: Throwable,
+        slot: ReplaySlotKey,
+        dispatchedSubmission: PendingReplaySubmission?,
         sourceThreadFor404: Long?,
         launchGen: Long,
     ) {
         val http = error as? AssistantHttpException
         if (http != null) {
             if (http.isAuthoritativeThreadNotFound && sourceThreadFor404 != null) {
-                pendingReplay = null
+                removePendingReplay(slot)
+                if (inFlightReplayRequestId == dispatchedSubmission?.clientRequestId) {
+                    inFlightReplayRequestId = null
+                }
                 handleAuthoritativeThreadDeleted(threadId = sourceThreadFor404)
                 return
             }
             if (http.status == HTTP_CONFLICT && http.errorCode == AssistantHttpException.ERROR_BUSY) {
-                pendingReplay = null
+                removePendingReplay(slot)
                 handleBusyLaunchConflict(http, launchGen)
                 return
             }
             if (http.status in 400..499) {
                 // Deterministic 4xx (including 422 validation_error / schema_validation and 409 conflicts)
-                // ALWAYS clears PendingReplaySubmission while preserving user draft!
-                pendingReplay = null
+                // ALWAYS clears this slot's PendingReplaySubmission while preserving user draft and other slots!
+                removePendingReplay(slot)
                 events.post(AssistantEvent.ErrorNotice(describeError(http)))
                 if (http.status == HTTP_CONFLICT) {
                     val selected = _state.value.selectedThreadId
@@ -895,7 +1553,19 @@ class AssistantStore(
             }
         }
 
-        // Transport / timeout / 5xx: RETAIN `pendingReplay` for idempotent client_request_id replay!
+        // Transport / timeout / 5xx: RETAIN `pendingReplaysBySlot[slot]` for idempotent client_request_id replay!
+        if (dispatchedSubmission != null && pendingReplaysBySlot[slot] == null) {
+            val targetDeleted = when (val t = dispatchedSubmission.target) {
+                is ReplayTarget.SendMessage -> t.threadId in deletedIds
+                is ReplayTarget.RetryTurn -> t.threadId in deletedIds
+                is ReplayTarget.CreateThread,
+                is ReplayTarget.ForkThread,
+                -> false
+            }
+            if (!targetDeleted) {
+                putPendingReplay(slot, dispatchedSubmission)
+            }
+        }
         events.post(
             if (isNetworkError(error)) {
                 AssistantEvent.OfflineActionUnavailable
@@ -1023,10 +1693,57 @@ class AssistantStore(
 
     // ---- Non-launch mutations: stopTurn, dismissProposal, deleteThread -----
 
-    fun stopTurn(threadId: Long, attemptId: String) {
+    fun stopTurn(
+        threadId: Long,
+        attemptId: String,
+        validateKnownState: Boolean = false,
+        acknowledgedAction: String? = null,
+        onControlDecision: (acceptedToDispatch: Boolean, upgradedAction: String?) -> Unit = { _, _ -> },
+    ) {
         if (stopped) return
         control.launch {
             if (stopped) return@launch
+            if (validateKnownState) {
+                val cur = _state.value
+                val liveTailMatch = if (!cur.viewingIsStaleCache && cur.viewingThread?.id == threadId) {
+                    cur.viewingThread.messages.lastOrNull()?.takeIf { tail ->
+                        tail.attemptId == attemptId && !TurnStatus.fromWire(tail.status).isTerminal
+                    }
+                } else {
+                    null
+                }
+                val polledSnapshotMatch = latestPolledSnapshot
+                    ?.takeIf { it.id == threadId }
+                    ?.messages
+                    ?.lastOrNull()
+                    ?.takeIf { tail ->
+                        tail.attemptId == attemptId && !TurnStatus.fromWire(tail.status).isTerminal
+                    }
+                val stillActive = polledAttemptId == attemptId ||
+                    cur.activeStub?.attemptId == attemptId ||
+                    attemptId in unresolvedAttemptIds ||
+                    liveTailMatch != null
+                if (!stillActive) {
+                    onControlDecision(false, null)
+                    return@launch
+                }
+
+                if (acknowledgedAction != null && acknowledgedAction != ACTION_APPLY) {
+                    val stubIsApply = cur.activeStub
+                        ?.takeIf { it.attemptId == attemptId }
+                        ?.action == ACTION_APPLY
+                    val liveIsApply = liveTailMatch?.action == ACTION_APPLY ||
+                        polledSnapshotMatch?.action == ACTION_APPLY
+                    val knownIsApply = knownFactsByThread[threadId]
+                        ?.takeIf { it.latestAssistantAttemptId == attemptId }
+                        ?.latestAssistantAction == ACTION_APPLY
+                    if (stubIsApply || liveIsApply || knownIsApply) {
+                        onControlDecision(false, ACTION_APPLY)
+                        return@launch
+                    }
+                }
+            }
+            onControlDecision(true, null)
             val capturedIntentGen = viewIntentGeneration
             enterThreadMutation(threadId)
             var stopError: Throwable? = null
@@ -1209,10 +1926,26 @@ class AssistantStore(
         }
     }
 
-    fun dismissProposal(threadId: Long, proposalMessageId: Long) {
+    fun dismissProposal(
+        threadId: Long,
+        proposalMessageId: Long,
+        validateKnownState: Boolean = false,
+    ) {
         if (stopped) return
         control.launch {
             if (stopped) return@launch
+            if (validateKnownState) {
+                val cur = _state.value
+                if (threadId in deletedIds || mutatingCount(threadId) > 0) return@launch
+                if (polledThreadId == threadId || cur.activeStub?.threadId == threadId) return@launch
+                val facts = currentLiveOrKnownFacts(threadId) ?: return@launch
+                if (!TurnStatus.fromWire(facts.status).isTerminal ||
+                    !facts.proposalOpen ||
+                    facts.proposalMessageId != proposalMessageId
+                ) {
+                    return@launch
+                }
+            }
             val launchGen = viewIntentGeneration
             enterThreadMutation(threadId)
             var failure: Throwable? = null
@@ -1254,29 +1987,34 @@ class AssistantStore(
             }
 
             if (!dismissed) return@launch
-            // Preserve user draft; mark proposalOpen = false in viewingThread and refresh cache!
-            _state.update { cur ->
-                val updatedViewing = cur.viewingThread?.let { vt ->
-                    if (vt.id == threadId) vt.copy(proposalOpen = false, proposalMessageId = null) else vt
-                }
-                cur.copy(
-                    viewingThread = updatedViewing,
-                    history = cur.history.map { row ->
-                        if (row.id == threadId) row.copy(proposalOpen = false, proposalMessageId = null) else row
-                    },
-                )
-            }
-            // Refresh live thread snapshot best-effort so payload_cache reflects dismissed proposal.
+            // Preserve user draft; fence consumed proposal ID across state, History, and cache!
+            markConsumedProposalOnThread(threadId, proposalMessageId)
+            // Refresh live thread snapshot best-effort even if unselected so payload_cache reflects dismissed proposal.
             if (polledThreadId != threadId && threadId !in deletedIds) {
-                refreshSelectedUnpolledThread(threadId)
+                refreshUnpolledThreadSnapshot(threadId)
             }
         }
     }
 
-    fun deleteThread(threadId: Long) {
+    fun deleteThread(
+        threadId: Long,
+        validateKnownState: Boolean = false,
+    ) {
         if (stopped) return
         control.launch {
             if (stopped) return@launch
+            if (validateKnownState) {
+                val cur = _state.value
+                if (cur.view != AssistantView.HISTORY) return@launch
+                if (threadId in deletedIds || mutatingCount(threadId) > 0) return@launch
+                if (polledThreadId == threadId || cur.activeStub?.threadId == threadId) return@launch
+                val histRow = cur.history.firstOrNull { it.id == threadId } ?: return@launch
+                if (!TurnStatus.fromWire(histRow.status).isTerminal) return@launch
+                val vt = cur.viewingThread?.takeIf { it.id == threadId && !cur.viewingIsStaleCache }
+                if (vt != null && !TurnStatus.fromWire(vt.status).isTerminal) return@launch
+                val known = knownFactsByThread[threadId]
+                if (known != null && !TurnStatus.fromWire(known.status).isTerminal) return@launch
+            }
             enterThreadMutation(threadId)
             var failure: Throwable? = null
             var deletedOk = false
@@ -1344,6 +2082,8 @@ class AssistantStore(
         admission: TurnAdmissionResponseDto,
         stubAction: String,
         stubDisplayText: String,
+        stubProvider: String? = null,
+        stubModel: String? = null,
         canNavigate: Boolean,
         capturedIntentGen: Long,
     ) {
@@ -1366,6 +2106,8 @@ class AssistantStore(
             action = stubAction,
             displayText = stubDisplayText,
             startedAt = admission.startedAt,
+            provider = stubProvider,
+            model = stubModel,
         )
 
         if (polledAttemptId == null || polledAttemptId == admission.attemptId) {
@@ -1377,6 +2119,7 @@ class AssistantStore(
             pollJob?.cancel()
 
             val shouldNavigate = canNavigate && viewIntentGeneration == capturedIntentGen
+            pendingLocalAdmissionByThread.remove(admission.threadId)
             _state.update { cur ->
                 val nextView = if (shouldNavigate) AssistantView.THREAD else cur.view
                 val nextSelected = if (shouldNavigate) admission.threadId else cur.selectedThreadId
@@ -1396,6 +2139,8 @@ class AssistantStore(
                     activeStub = stub,
                     polledThreadId = admission.threadId,
                     polledAttemptId = admission.attemptId,
+                    lastAdmittedAttemptByThread = cur.lastAdmittedAttemptByThread +
+                        (admission.threadId to admission.attemptId),
                     isStalledPoll = false,
                 )
             }
@@ -1404,6 +2149,8 @@ class AssistantStore(
             pollJob = if (isForeground) launchPollLoop(admission.threadId, admission.attemptId, newPollGen) else null
             return
         }
+
+        pendingLocalAdmissionByThread[admission.threadId] = admission.attemptId
 
         // Non-evicting probe when another poll B != admission.attemptId is already active (R8-M1, R9-M1, R10-M2, R15-M2):
         probeAcceptedTurnWhileBusy(
@@ -1522,12 +2269,16 @@ class AssistantStore(
         }
 
         val prevPolledThreadId = observedPollTuple.first
+        val sanitizedLiveSnapshot = liveSnapshotOrNull?.let(::sanitizeDetailConsumedProposals)
+        if (sanitizedLiveSnapshot != null) {
+            recordKnownLiveThreadFacts(sanitizedLiveSnapshot)
+        }
         val newPollGen = ++pollGeneration
         bumpRevision(candidateThreadId)
         pollStartedAtMs = elapsedRealtime()
         polledThreadId = candidateThreadId
         polledAttemptId = candidateAttemptId
-        latestPolledSnapshot = liveSnapshotOrNull
+        latestPolledSnapshot = sanitizedLiveSnapshot
 
         val oldJob = pollJob
         pollJob = null
@@ -1536,18 +2287,24 @@ class AssistantStore(
         }
 
         val shouldNavigate = canNavigate && viewIntentGeneration == capturedIntentGen
+        val queuedLocalAdmission = pendingLocalAdmissionByThread.remove(candidateThreadId)
         _state.update { cur ->
             val nextView = if (shouldNavigate) AssistantView.THREAD else cur.view
             val nextSelected = if (shouldNavigate) candidateThreadId else cur.selectedThreadId
-            val publishViewing = liveSnapshotOrNull != null &&
+            val publishViewing = sanitizedLiveSnapshot != null &&
                 nextView == AssistantView.THREAD &&
                 nextSelected == candidateThreadId &&
                 (capturedOpenGen == null || openGeneration == capturedOpenGen)
+            val nextAdmittedMap = if (queuedLocalAdmission != null) {
+                cur.lastAdmittedAttemptByThread + (candidateThreadId to queuedLocalAdmission)
+            } else {
+                cur.lastAdmittedAttemptByThread
+            }
             cur.copy(
                 view = nextView,
                 selectedThreadId = nextSelected,
                 viewingThread = when {
-                    publishViewing -> liveSnapshotOrNull
+                    publishViewing -> sanitizedLiveSnapshot
                     shouldNavigate -> cur.viewingThread?.takeIf { it.id == candidateThreadId }
                     else -> cur.viewingThread
                 },
@@ -1555,6 +2312,7 @@ class AssistantStore(
                 activeStub = stubOrNull,
                 polledThreadId = candidateThreadId,
                 polledAttemptId = candidateAttemptId,
+                lastAdmittedAttemptByThread = nextAdmittedMap,
                 isStalledPoll = false,
             )
         }
@@ -1588,10 +2346,13 @@ class AssistantStore(
         if (currentPollTuple() != observedPollTuple) return false
         if (!isThreadCleanAtRev(threadId, targetRev)) return false
 
+        val cleanSnapshot = sanitizeDetailConsumedProposals(snapshot)
+        recordKnownLiveThreadFacts(cleanSnapshot)
+
         // Step 1: single synchronous, non-suspending state + optional poll-release commit!
         val committedRev = bumpRevision(threadId)
-        val isTerminal = TurnStatus.fromWire(snapshot.status).isTerminal
-        val latestAssistant = snapshot.messages.lastOrNull { it.role == "assistant" }
+        val isTerminal = TurnStatus.fromWire(cleanSnapshot.status).isTerminal
+        val latestAssistant = cleanSnapshot.messages.lastOrNull { it.role == "assistant" }
         if (isTerminal && latestAssistant != null && latestAssistant.attemptId.isNotBlank()) {
             noteTerminalAttemptSideEffects(latestAssistant.attemptId, latestAssistant.coachMutated)
         }
@@ -1609,6 +2370,7 @@ class AssistantStore(
         }
 
         val shouldSelect = selectIfIntentMatchesGen != null && viewIntentGeneration == selectIfIntentMatchesGen
+        val queuedLocalAdmission = pendingLocalAdmissionByThread.remove(threadId)
         _state.update { cur ->
             val nextView = if (shouldSelect) AssistantView.THREAD else cur.view
             val nextSelected = if (shouldSelect) threadId else cur.selectedThreadId
@@ -1622,14 +2384,20 @@ class AssistantStore(
             } else {
                 cur.activeStub
             }
+            val nextAdmittedMap = if (queuedLocalAdmission != null) {
+                cur.lastAdmittedAttemptByThread + (threadId to queuedLocalAdmission)
+            } else {
+                cur.lastAdmittedAttemptByThread
+            }
             cur.copy(
                 view = nextView,
                 selectedThreadId = nextSelected,
-                viewingThread = if (shouldSetViewing) snapshot else cur.viewingThread,
+                viewingThread = if (shouldSetViewing) cleanSnapshot else cur.viewingThread,
                 viewingIsStaleCache = if (shouldSetViewing) false else cur.viewingIsStaleCache,
                 activeStub = nextStub,
                 polledThreadId = if (clearPollIfMatchesTuple) null else cur.polledThreadId,
                 polledAttemptId = if (clearPollIfMatchesTuple) null else cur.polledAttemptId,
+                lastAdmittedAttemptByThread = nextAdmittedMap,
                 isStalledPoll = if (clearPollIfMatchesTuple) false else cur.isStalledPoll,
             )
         }
@@ -1638,13 +2406,22 @@ class AssistantStore(
             ensureUnresolvedRecoveryRunning()
         }
 
-        // Step 2: serialized Room persistence — touches ZERO poll-ownership fields!
+        // Step 2: serialized Room persistence — single atomic sanitized write (`M4-R3-05`)!
         if (isTerminal && rawJson != null) {
-            repository.cacheAcceptedTerminalThread(threadId, rawJson) {
-                withContext(controlContext) {
-                    isThreadCleanAtRev(threadId, committedRev)
-                }
-            }
+            repository.cacheAcceptedTerminalThread(
+                threadId = threadId,
+                rawJson = rawJson,
+                stillEligible = {
+                    withContext(controlContext) {
+                        isThreadCleanAtRev(threadId, committedRev)
+                    }
+                },
+                currentConsumedProposalsForThread = {
+                    withContext(controlContext) {
+                        consumedProposalIdsByThread[threadId]?.toSet().orEmpty()
+                    }
+                },
+            )
             if (_state.value.view == AssistantView.HISTORY) {
                 refreshHistoryAsync()
             }
@@ -1657,6 +2434,7 @@ class AssistantStore(
         rawJson: String?,
         targetRev: Long,
         requiredOpenGen: Long? = null,
+        observedFactSeq: Long? = null,
     ): Boolean {
         val threadId = snapshot.id
         if (!TurnStatus.fromWire(snapshot.status).isTerminal) return false
@@ -1664,29 +2442,137 @@ class AssistantStore(
         if (polledThreadId == threadId) return false
         if (!isThreadCleanAtRev(threadId, targetRev)) return false
 
+        val cleanSnapshot = sanitizeDetailConsumedProposals(snapshot)
+        recordKnownLiveThreadFacts(cleanSnapshot, observedFactSeq ?: ++factObservationSeq)
+
         // Step 1: non-suspending commit independent of any unrelated thread's poll tuple (R18-M2)
         val committedRev = bumpRevision(threadId)
-        val latestAssistant = snapshot.messages.lastOrNull { it.role == "assistant" }
+        val latestAssistant = cleanSnapshot.messages.lastOrNull { it.role == "assistant" }
         if (latestAssistant != null && latestAssistant.attemptId.isNotBlank()) {
             noteTerminalAttemptSideEffects(latestAssistant.attemptId, latestAssistant.coachMutated)
         }
+        val queuedLocalAdmission = pendingLocalAdmissionByThread.remove(threadId)
         _state.update { cur ->
             val shouldSetViewing = cur.view == AssistantView.THREAD && cur.selectedThreadId == threadId
+            val nextAdmittedMap = if (queuedLocalAdmission != null) {
+                cur.lastAdmittedAttemptByThread + (threadId to queuedLocalAdmission)
+            } else {
+                cur.lastAdmittedAttemptByThread
+            }
             cur.copy(
-                viewingThread = if (shouldSetViewing) snapshot else cur.viewingThread,
+                viewingThread = if (shouldSetViewing) cleanSnapshot else cur.viewingThread,
                 viewingIsStaleCache = if (shouldSetViewing) false else cur.viewingIsStaleCache,
+                lastAdmittedAttemptByThread = nextAdmittedMap,
             )
         }
 
-        // Step 2: serialized Room persistence
+        // Step 2: serialized Room persistence — single atomic sanitized write (`M4-R3-05`)!
         if (rawJson != null) {
-            repository.cacheAcceptedTerminalThread(threadId, rawJson) {
-                withContext(controlContext) {
-                    polledThreadId != threadId && isThreadCleanAtRev(threadId, committedRev)
+            repository.cacheAcceptedTerminalThread(
+                threadId = threadId,
+                rawJson = rawJson,
+                stillEligible = {
+                    withContext(controlContext) {
+                        polledThreadId != threadId && isThreadCleanAtRev(threadId, committedRev)
+                    }
+                },
+                currentConsumedProposalsForThread = {
+                    withContext(controlContext) {
+                        consumedProposalIdsByThread[threadId]?.toSet().orEmpty()
+                    }
+                },
+            )
+        }
+        return true
+    }
+
+    /**
+     * Refreshes an unpolled thread's snapshot and `payload_cache` entry even when
+     * [id] is not currently selected (e.g., source thread after `fork(apply)`
+     * navigates to the new fork or after `dismissProposal` followed by navigation),
+     * updating `viewingThread` iff [id] is currently selected and preserving any
+     * active poll on another thread (`M4-R2-04`, `M4-R3-04`).
+     */
+    private suspend fun refreshUnpolledThreadSnapshot(
+        id: Long,
+        allowRevisionRetry: Boolean = true,
+    ) {
+        if (stopped || id in deletedIds || polledThreadId == id) return
+
+        val observedTuple = currentPollTuple()
+        val revAtStart = threadRevision(id)
+        val fetchFactSeq = ++factObservationSeq
+        val capturedIntentGen = viewIntentGeneration
+
+        val fetched = try {
+            repository.fetchLiveThread(id)
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (_: ServerSessionClosedException) {
+            return
+        } catch (error: Throwable) {
+            if ((error as? AssistantHttpException)?.isAuthoritativeThreadNotFound == true) {
+                handleAuthoritativeThreadDeleted(threadId = id)
+            }
+            return
+        }
+
+        if (stopped || id in deletedIds || polledThreadId == id) return
+        val snapshot = sanitizeDetailConsumedProposals(fetched.detail)
+        val isTerminal = TurnStatus.fromWire(snapshot.status).isTerminal
+        var rejectedByRevision = false
+
+        if (isTerminal) {
+            val published = tryPublishUnpolledThreadSnapshot(
+                snapshot = snapshot,
+                rawJson = fetched.raw,
+                targetRev = revAtStart,
+                observedFactSeq = fetchFactSeq,
+            )
+            if (!published && threadRevision(id) != revAtStart) {
+                rejectedByRevision = true
+            }
+        } else {
+            val latest = snapshot.messages.lastOrNull { it.role == "assistant" }
+            val candidateAttemptId = latest?.attemptId?.takeIf { it.isNotBlank() }
+            var adopted = false
+            if (candidateAttemptId != null && polledThreadId == null) {
+                adopted = tryAdoptLiveAttempt(
+                    candidateThreadId = id,
+                    candidateAttemptId = candidateAttemptId,
+                    stubOrNull = stubFromThread(snapshot, latest),
+                    liveSnapshotOrNull = snapshot,
+                    observedPollTuple = if (observedTuple.first == null) observedTuple else currentPollTuple(),
+                    targetRev = revAtStart,
+                    canNavigate = false,
+                    capturedIntentGen = capturedIntentGen,
+                )
+            }
+            if (!adopted && polledThreadId != id) {
+                if (isThreadCleanAtRev(id, revAtStart)) {
+                    bumpRevision(id)
+                    recordKnownLiveThreadFacts(snapshot, fetchFactSeq)
+                    _state.update { cur ->
+                        val show = cur.view == AssistantView.THREAD && cur.selectedThreadId == id
+                        cur.copy(
+                            viewingThread = if (show) snapshot else cur.viewingThread,
+                            viewingIsStaleCache = if (show) false else cur.viewingIsStaleCache,
+                        )
+                    }
+                } else if (threadRevision(id) != revAtStart) {
+                    rejectedByRevision = true
                 }
             }
         }
-        return true
+
+        if (allowRevisionRetry &&
+            rejectedByRevision &&
+            !stopped &&
+            polledThreadId != id &&
+            id !in deletedIds
+        ) {
+            refreshUnpolledThreadSnapshot(id, allowRevisionRetry = false)
+        }
     }
 
     private suspend fun refreshSelectedUnpolledThread(
@@ -1767,11 +2653,14 @@ class AssistantStore(
                 }
             }
             if (!adopted && polledThreadId != id) {
+                val clean = sanitizeDetailConsumedProposals(snapshot)
                 if (isThreadCleanAtRev(id, revAtStart)) {
+                    bumpRevision(id)
+                    recordKnownLiveThreadFacts(clean)
                     _state.update { cur ->
                         val show = cur.view == AssistantView.THREAD && cur.selectedThreadId == id
                         cur.copy(
-                            viewingThread = if (show) snapshot else cur.viewingThread,
+                            viewingThread = if (show) clean else cur.viewingThread,
                             viewingIsStaleCache = if (show) false else cur.viewingIsStaleCache,
                         )
                     }
@@ -1800,6 +2689,10 @@ class AssistantStore(
         refreshHistoryWhenInHistoryView: Boolean = true,
     ) {
         deletedIds.add(threadId)
+        knownFactsByThread.remove(threadId)
+        consumedProposalIdsByThread.remove(threadId)
+        pendingLocalAdmissionByThread.remove(threadId)
+        removePendingReplaysForDeletedThread(threadId)
 
         val shouldClearPoll = (expectedPollTupleToClear != null && currentPollTuple() == expectedPollTupleToClear) ||
             polledThreadId == threadId
@@ -1834,6 +2727,7 @@ class AssistantStore(
                 polledThreadId = if (shouldClearPoll) null else cur.polledThreadId,
                 polledAttemptId = if (shouldClearPoll) null else cur.polledAttemptId,
                 isStalledPoll = if (shouldClearPoll) false else cur.isStalledPoll,
+                lastAdmittedAttemptByThread = cur.lastAdmittedAttemptByThread - threadId,
                 history = cur.history.filterNot { it.id in deletedIds },
             )
         }
@@ -2080,14 +2974,16 @@ class AssistantStore(
             }
 
             // Non-terminal (PENDING, RUNNING, or UNKNOWN) — advance revision synchronously (`specs/assistant.md` §3):
+            val cleanSnapshot = sanitizeDetailConsumedProposals(snapshot)
+            recordKnownLiveThreadFacts(cleanSnapshot)
             bumpRevision(threadId)
-            latestPolledSnapshot = snapshot
-            val updatedStub = stubFromThread(snapshot, latest) ?: _state.value.activeStub
+            latestPolledSnapshot = cleanSnapshot
+            val updatedStub = stubFromThread(cleanSnapshot, latest) ?: _state.value.activeStub
             _state.update { cur ->
                 val show = cur.view == AssistantView.THREAD && cur.selectedThreadId == threadId
                 cur.copy(
                     activeStub = updatedStub,
-                    viewingThread = if (show) snapshot else cur.viewingThread,
+                    viewingThread = if (show) cleanSnapshot else cur.viewingThread,
                     viewingIsStaleCache = if (show) false else cur.viewingIsStaleCache,
                 )
             }
@@ -2123,20 +3019,22 @@ class AssistantStore(
         val latestStatus = TurnStatus.fromWire(latest.status)
         if (!latestStatus.isTerminal && !TurnStatus.fromWire(snapshot.status).isTerminal) {
             // Atomically adopt superseding live attempt on same thread!
+            val cleanSnapshot = sanitizeDetailConsumedProposals(snapshot)
+            recordKnownLiveThreadFacts(cleanSnapshot)
             val newGen = ++pollGeneration
             bumpRevision(threadId)
             pollStartedAtMs = elapsedRealtime()
             registerAcceptedAttempt(threadId, latest.attemptId, latest.id)
             polledAttemptId = latest.attemptId
-            latestPolledSnapshot = snapshot
-            val nextStub = stubFromThread(snapshot, latest)
+            latestPolledSnapshot = cleanSnapshot
+            val nextStub = stubFromThread(cleanSnapshot, latest)
             _state.update { cur ->
                 val show = cur.view == AssistantView.THREAD && cur.selectedThreadId == threadId
                 cur.copy(
                     activeStub = nextStub,
                     polledThreadId = threadId,
                     polledAttemptId = latest.attemptId,
-                    viewingThread = if (show) snapshot else cur.viewingThread,
+                    viewingThread = if (show) cleanSnapshot else cur.viewingThread,
                     viewingIsStaleCache = if (show) false else cur.viewingIsStaleCache,
                     isStalledPoll = false,
                 )
@@ -2584,12 +3482,18 @@ class AssistantStore(
 
     private suspend fun loadHistory(): Boolean {
         val mySeq = ++historyLoadSeq
-        val rows = try {
-            repository.history(
+        val historyFactSeq = ++factObservationSeq
+        val result = try {
+            repository.historyWithProvenance(
                 currentDeletedIds = { withContext(controlContext) { deletedIds.toSet() } },
                 currentKeepIds = {
                     withContext(controlContext) {
                         setOfNotNull(polledThreadId, _state.value.selectedThreadId)
+                    }
+                },
+                currentConsumedProposals = {
+                    withContext(controlContext) {
+                        consumedProposalIdsByThread.mapValues { (_, ids) -> ids.toSet() }
                     }
                 },
             )
@@ -2601,9 +3505,22 @@ class AssistantStore(
             debugLog.log(TAG, "history load failed (${error.javaClass.simpleName})")
             return false
         }
+        val rows = result.rows
         if (mySeq >= highestPublishedHistorySeq) {
             highestPublishedHistorySeq = mySeq
-            _state.update { it.copy(history = rows.filterNot { row -> row.id in deletedIds }) }
+            val sanitizedRows = rows.mapNotNull { row ->
+                if (row.id in deletedIds) return@mapNotNull null
+                val propId = row.proposalMessageId
+                if (propId != null && consumedProposalIdsByThread[row.id]?.contains(propId) == true) {
+                    row.copy(proposalOpen = false, proposalMessageId = null)
+                } else {
+                    row
+                }
+            }
+            if (result.isLive) {
+                reconcileKnownFactsWithLiveHistory(sanitizedRows, historyFactSeq)
+            }
+            _state.update { it.copy(history = sanitizedRows) }
         }
         return rows.isNotEmpty()
     }
@@ -2657,6 +3574,21 @@ class AssistantStore(
             mutatingCountByThread[threadId] = nextCount
         }
         bumpRevision(threadId)
+        if (nextCount == 0 && !stopped) {
+            control.launch {
+                val cur = _state.value
+                if (!stopped &&
+                    cur.view == AssistantView.THREAD &&
+                    cur.selectedThreadId == threadId &&
+                    cur.viewingThread == null &&
+                    cur.activeStub?.threadId != threadId &&
+                    polledThreadId != threadId &&
+                    threadId !in deletedIds
+                ) {
+                    refreshSelectedUnpolledThread(threadId)
+                }
+            }
+        }
     }
 
     private fun timeoutWindowMs(): Long {
@@ -2688,6 +3620,8 @@ class AssistantStore(
             action = msg.action,
             displayText = precedingUser?.displayText ?: thread.title,
             startedAt = msg.startedAt,
+            provider = thread.provider,
+            model = thread.model,
         )
     }
 
@@ -2733,6 +3667,7 @@ class AssistantStore(
         const val ACTION_RECOVER = "recover"
 
         const val MODULE_DISABLED_MESSAGE = "Assistant is disabled on the server"
+        const val REPLAY_MAX_AGE_MS = 23L * 60L * 60L * 1_000L
 
         private const val POLL_INTERVAL_MS = 1_000L
         private const val DEFAULT_TURN_TIMEOUT_SEC = 360

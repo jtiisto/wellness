@@ -186,6 +186,7 @@ class ShellModulesStore(
             "coach",
             "analysis",
             "trends",
+            "assistant",
         )
 
         private fun registerProcessForegroundObserver(onForeground: () -> Unit) {

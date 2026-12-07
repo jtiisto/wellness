@@ -64,6 +64,7 @@ import dev.jtiisto.wellness.bootWellness
 import dev.jtiisto.wellness.core.ble.capture.HrCaptureState
 import dev.jtiisto.wellness.core.ble.di.HrCaptureStateQualifier
 import dev.jtiisto.wellness.core.data.analysis.AnalysisEvents
+import dev.jtiisto.wellness.core.data.assistant.AssistantEvents
 import dev.jtiisto.wellness.core.data.network.ServerBootstrap
 import dev.jtiisto.wellness.core.data.network.ServerResolution
 import dev.jtiisto.wellness.core.data.shell.ShellModulesStore
@@ -75,6 +76,7 @@ import dev.jtiisto.wellness.core.ui.theme.LogbookTheme
 import dev.jtiisto.wellness.core.ui.theme.selectionUnderline
 import dev.jtiisto.wellness.core.ui.theme.topRule
 import dev.jtiisto.wellness.feature.analysis.ui.AnalysisScreen
+import dev.jtiisto.wellness.feature.assistant.ui.AssistantScreen
 import dev.jtiisto.wellness.feature.coach.CoachScreen
 import dev.jtiisto.wellness.feature.journal.JournalTab
 import dev.jtiisto.wellness.feature.trends.ui.TrendsScreen
@@ -126,6 +128,16 @@ fun WellnessApp() {
         val analysisEvents = koinInject<AnalysisEvents>()
         LaunchedEffect(analysisEvents) {
             analysisEvents.events.collect { event ->
+                snackbarHostState.showSnackbar(
+                    message = event.message,
+                    duration = SnackbarDuration.Short,
+                )
+            }
+        }
+
+        val assistantEvents = koinInject<AssistantEvents>()
+        LaunchedEffect(assistantEvents) {
+            assistantEvents.events.collect { event ->
                 snackbarHostState.showSnackbar(
                     message = event.message,
                     duration = SnackbarDuration.Short,
@@ -403,6 +415,7 @@ private fun DestinationScreen(
         COACH_ROUTE -> CoachScreen()
         ANALYSIS_ROUTE -> AnalysisScreen()
         TRENDS_ROUTE -> TrendsScreen()
+        ASSISTANT_ROUTE -> AssistantScreen()
         TOOLS_ROUTE -> ToolsScreen(snackbarHostState)
         else -> error("No screen for route '${destination.route}'")
     }

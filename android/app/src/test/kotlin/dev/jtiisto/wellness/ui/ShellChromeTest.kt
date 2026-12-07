@@ -24,7 +24,7 @@ class ShellChromeTest {
     @DisplayName("default compiled tabs match server MODULES order followed by Tools")
     fun theDefaultRouteSet() {
         assertEquals(
-            listOf("journal", "coach", "analysis", "trends", "tools"),
+            listOf("journal", "coach", "analysis", "trends", "assistant", "tools"),
             defaultDestinations.map { it.route },
         )
     }

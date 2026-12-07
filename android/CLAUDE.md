@@ -7,7 +7,7 @@ Codex and other tools that don't follow `@` imports: read the two files above fi
 they are the rules this file builds on.
 
 ## Overview
-Native Android client for the Wellness system (Journal, Coach, Trends, Analysis), working against the same FastAPI server APIs as the PWA at this repo's root. Android client only — server changes happen at the root, and a protocol change lands as one atomic commit across server, PWA, and this tree (the point of the 2026-08 monorepo graft).
+Native Android client for the Wellness system (Journal, Coach, Trends, Analysis, Assistant), working against the same FastAPI server APIs as the PWA at this repo's root. Android client only — server changes happen at the root, and a protocol change lands as one atomic commit across server, PWA, and this tree (the point of the 2026-08 monorepo graft).
 
 ## Dev Environment
 - `local.properties` (untracked) sets `sdk.dir`; `wellness.baseUrl` (debug/release) and `wellness.dev.baseUrl` (the `dev` build type) override the compiled-in server URLs — the tracked defaults are placeholders, so builds MUST set the key for the variant they build (see `local.properties.template`)
@@ -26,13 +26,13 @@ Native Android client for the Wellness system (Journal, Coach, Trends, Analysis)
 - `build-logic/` — convention plugins `wellness.android.application|library|feature`
 - `app/` — MainActivity, nav shell, Koin bootstrap, WorkManager init, home-screen widget (Glance; `widget/`, spec: `specs/widget.md`)
 - `core/data/` — Room, Ktor, DTOs, repositories, sync engine (headless-testable; no Compose deps)
-- `core/ui/` — M3 theme + shared composables
-- `feature/{journal,coach,trends,analysis}/` — ViewModels + screens only; features depend on `core/*`, never on each other; UI never touches DAOs
+- `core/ui/` — M3 Logbook theme, shared composables, and shared CommonMark AST/Markdown renderer
+- `feature/{journal,coach,trends,analysis,assistant}/` — ViewModels + screens only; features depend on `core/*`, never on each other; UI never touches DAOs
 
 ## Protocol Conventions
 The wire rules are "Shared ground" in the root `CLAUDE.md`. Here they mean:
 - One shared `Json { ignoreUnknownKeys; explicitNulls=false; encodeDefaults=false }`.
-- Coach/journal goldens live in `testdata/golden/`; the HR goldens are the root's `../test/hr/golden/`, staged onto the test classpath by a Sync task in `core/data` — never a second copy.
+- Coach/journal goldens live in `testdata/golden/`; the HR and Assistant goldens live at the root (`../test/hr/golden/` and `../test/assistant/golden/`), staged onto the test classpath by Sync tasks in `core/data` — never a second copy.
 
 ## Specs
 Specs live in `specs/`, one markdown file per feature or component.

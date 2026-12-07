@@ -2,6 +2,7 @@ package dev.jtiisto.wellness.ui
 
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Analytics
+import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Checklist
 import androidx.compose.material.icons.outlined.FitnessCenter
 import androidx.compose.material.icons.outlined.Insights
@@ -15,6 +16,7 @@ internal const val JOURNAL_ROUTE = "journal"
 internal const val COACH_ROUTE = "coach"
 internal const val ANALYSIS_ROUTE = "analysis"
 internal const val TRENDS_ROUTE = "trends"
+internal const val ASSISTANT_ROUTE = "assistant"
 internal const val TOOLS_ROUTE = "tools"
 
 @Immutable
@@ -54,6 +56,11 @@ internal val COMPILED_FEATURE_DESTINATIONS: Map<String, TopLevelDestination> = l
         route = TRENDS_ROUTE,
         label = "Trends",
         icon = Icons.Outlined.Insights,
+    ),
+    ASSISTANT_ROUTE to TopLevelDestination(
+        route = ASSISTANT_ROUTE,
+        label = "Assistant",
+        icon = Icons.Outlined.ChatBubbleOutline,
     ),
 )
 

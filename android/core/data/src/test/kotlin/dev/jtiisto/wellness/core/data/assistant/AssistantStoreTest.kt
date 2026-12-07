@@ -1017,10 +1017,18 @@ class AssistantStoreTest {
 
         val cacheWriteEntered = CompletableDeferred<Unit>()
         val cacheWriteRelease = CompletableDeferred<Unit>()
-        coEvery { h.repo.cacheAcceptedTerminalThread(90L, any(), any<suspend () -> Boolean>()) } coAnswers {
+        coEvery {
+            h.repo.cacheAcceptedTerminalThread(
+                90L,
+                any(),
+                any<suspend () -> Boolean>(),
+                any<suspend () -> Set<Long>>(),
+            )
+        } coAnswers {
             cacheWriteEntered.complete(Unit)
             cacheWriteRelease.await()
             val eligible = arg<suspend () -> Boolean>(2)
+            arg<suspend () -> Set<Long>>(3).invoke()
             if (eligible()) h.cachedThreads[90L] = arg(1)
         }
 
@@ -2150,6 +2158,22 @@ class AssistantStoreTest {
                 }
             }
             coEvery {
+                repo.cacheAcceptedTerminalThread(
+                    any(),
+                    any(),
+                    any<suspend () -> Boolean>(),
+                    any<suspend () -> Set<Long>>(),
+                )
+            } coAnswers {
+                val threadId = arg<Long>(0)
+                val rawJson = arg<String>(1)
+                val stillEligible = arg<suspend () -> Boolean>(2)
+                arg<suspend () -> Set<Long>>(3).invoke()
+                if (stillEligible()) {
+                    cachedThreads[threadId] = rawJson
+                }
+            }
+            coEvery {
                 repo.purgeDeletedThreadFromCache(any(), any<suspend () -> Set<Long>>())
             } coAnswers {
                 val threadId = arg<Long>(0)
@@ -2157,6 +2181,7 @@ class AssistantStoreTest {
                 cachedThreads.remove(threadId)
                 purgedThreadIds += threadId
             }
+            coEvery { repo.markProposalConsumedInCache(any(), any()) } returns Unit
 
             every { repo.encodeCreateThread(any()) } answers {
                 WellnessJson.encodeToString(CreateThreadRequestDto.serializer(), arg(0))
@@ -2197,12 +2222,44 @@ class AssistantStoreTest {
         }
 
         fun stubHistory(rows: List<ThreadSummaryDto>) {
+            val computeRows: suspend (
+                suspend () -> Set<Long>,
+                suspend () -> Set<Long>,
+                suspend () -> Map<Long, Set<Long>>,
+            ) -> List<ThreadSummaryDto> = { deletedFn, keepFn, consumedFn ->
+                val deleted = deletedFn()
+                keepFn()
+                val consumed = consumedFn()
+                rows.mapNotNull { row ->
+                    if (row.id in deleted) return@mapNotNull null
+                    val propId = row.proposalMessageId
+                    if (propId != null && consumed[row.id]?.contains(propId) == true) {
+                        row.copy(proposalOpen = false, proposalMessageId = null)
+                    } else {
+                        row
+                    }
+                }
+            }
             coEvery {
-                repo.history(any<suspend () -> Set<Long>>(), any<suspend () -> Set<Long>>())
+                repo.history(
+                    any<suspend () -> Set<Long>>(),
+                    any<suspend () -> Set<Long>>(),
+                    any<suspend () -> Map<Long, Set<Long>>>(),
+                )
             } coAnswers {
-                val deleted = arg<suspend () -> Set<Long>>(0).invoke()
-                arg<suspend () -> Set<Long>>(1).invoke()
-                rows.filterNot { it.id in deleted }
+                computeRows(arg(0), arg(1), arg(2))
+            }
+            coEvery {
+                repo.historyWithProvenance(
+                    any<suspend () -> Set<Long>>(),
+                    any<suspend () -> Set<Long>>(),
+                    any<suspend () -> Map<Long, Set<Long>>>(),
+                )
+            } coAnswers {
+                AssistantHistoryReadResult(
+                    rows = computeRows(arg(0), arg(1), arg(2)),
+                    isLive = true,
+                )
             }
         }
     }

@@ -749,6 +749,126 @@ class AssistantRepositoryTest {
         )
     }
 
+    @Test
+    @DisplayName("consumed-proposal fence strips consumed proposal_message_id from pre-admission history and cached thread detail while preserving newer proposals and unknown fields")
+    fun consumedProposalFenceSanitizesHistoryAndCachedThreadDetailPreservingNewerProposals() = runTest {
+        val rawHistoryWithProposals = """
+            [
+              {
+                "id": 42,
+                "title": "Consumed proposal thread",
+                "provider": "agy",
+                "status": "completed",
+                "resumable": true,
+                "proposal_open": true,
+                "proposal_message_id": 12,
+                "coach_mutated": false,
+                "created_at": "2030-01-15T18:30:00Z",
+                "updated_at": "2030-01-15T18:31:00Z",
+                "extra_flag": "keep-me"
+              },
+              {
+                "id": 99,
+                "title": "Newer proposal thread",
+                "provider": "claude",
+                "status": "completed",
+                "resumable": true,
+                "proposal_open": true,
+                "proposal_message_id": 18,
+                "coach_mutated": false,
+                "created_at": "2030-01-16T09:00:00Z",
+                "updated_at": "2030-01-16T09:02:00Z"
+              }
+            ]
+        """.trimIndent()
+        val rawDetailWithProposal12 = """
+            {
+              "id": 42,
+              "title": "Consumed proposal thread",
+              "provider": "agy",
+              "status": "completed",
+              "resumable": true,
+              "proposal_open": true,
+              "proposal_message_id": 12,
+              "coach_mutated": false,
+              "created_at": "2030-01-15T18:30:00Z",
+              "updated_at": "2030-01-15T18:31:00Z",
+              "extra_detail_key": 7,
+              "messages": []
+            }
+        """.trimIndent()
+
+        seedCache(AssistantRepository.threadKey(42L), rawDetailWithProposal12)
+
+        val repo = okRepository(rawHistoryWithProposals)
+        val rows = repo.history(
+            currentDeletedIds = { emptySet() },
+            currentKeepIds = { setOf(42L, 99L) },
+            currentConsumedProposals = { mapOf(42L to setOf(12L), 99L to setOf(12L)) },
+        )
+
+        val row42 = rows.first { it.id == 42L }
+        assertFalse(row42.proposalOpen)
+        assertNull(row42.proposalMessageId)
+
+        val row99 = rows.first { it.id == 99L }
+        assertTrue(row99.proposalOpen, "Newer proposal ID 18L must NOT be cleared by consumed fence for 12L")
+        assertEquals(18L, row99.proposalMessageId)
+
+        val cachedListJson = requireNotNull(cached(AssistantRepository.KEY_THREAD_LIST)).payloadJson
+        val cachedListArr = WellnessJson.parseToJsonElement(cachedListJson) as JsonArray
+        val obj42 = cachedListArr.first() as JsonObject
+        assertEquals(false, (obj42.getValue("proposal_open") as JsonPrimitive).boolean)
+        assertFalse(obj42.containsKey("proposal_message_id"))
+        assertEquals("keep-me", (obj42.getValue("extra_flag") as JsonPrimitive).content)
+
+        // markProposalConsumedInCache also strips proposal 12 from cached `thread_42` detail while preserving unknown keys:
+        repo.markProposalConsumedInCache(threadId = 42L, consumedProposalId = 12L)
+        val cachedDetail42 = requireNotNull(cached(AssistantRepository.threadKey(42L))).payloadJson
+        val detailObj42 = WellnessJson.parseToJsonElement(cachedDetail42) as JsonObject
+        assertEquals(false, (detailObj42.getValue("proposal_open") as JsonPrimitive).boolean)
+        assertFalse(detailObj42.containsKey("proposal_message_id"))
+        assertEquals(7L, (detailObj42.getValue("extra_detail_key") as JsonPrimitive).long)
+
+        // M4-R3-05: cacheAcceptedTerminalThread performs ONE single sanitized upsert when consumedProposalsForThread
+        // matches `proposal_message_id` (so even an immediate cancellation/exit after the write never leaves the
+        // consumed proposal in Room!), while preserving newer proposal IDs and unknown fields:
+        val upsertsBeforeAtomic = dao.upsertCalls
+        repo.cacheAcceptedTerminalThread(
+            threadId = 42L,
+            rawJson = rawDetailWithProposal12,
+            stillEligible = { true },
+            currentConsumedProposalsForThread = { setOf(12L) },
+        )
+        assertEquals(upsertsBeforeAtomic + 1, dao.upsertCalls, "Terminal detail cache write must be a single atomic upsert")
+        val atomicObj42 = WellnessJson.parseToJsonElement(
+            requireNotNull(cached(AssistantRepository.threadKey(42L))).payloadJson,
+        ) as JsonObject
+        assertEquals(false, (atomicObj42.getValue("proposal_open") as JsonPrimitive).boolean)
+        assertFalse(atomicObj42.containsKey("proposal_message_id"))
+        assertEquals(7L, (atomicObj42.getValue("extra_detail_key") as JsonPrimitive).long)
+
+        // Newer proposal ID 19 on thread 42 is preserved verbatim:
+        val rawDetailWithProposal19 = rawDetailWithProposal12.replace("\"proposal_message_id\": 12", "\"proposal_message_id\": 19")
+        repo.cacheAcceptedTerminalThread(
+            threadId = 42L,
+            rawJson = rawDetailWithProposal19,
+            stillEligible = { true },
+            currentConsumedProposalsForThread = { setOf(12L) },
+        )
+        val newerObj42 = WellnessJson.parseToJsonElement(
+            requireNotNull(cached(AssistantRepository.threadKey(42L))).payloadJson,
+        ) as JsonObject
+        assertEquals(true, (newerObj42.getValue("proposal_open") as JsonPrimitive).boolean)
+        assertEquals(19L, (newerObj42.getValue("proposal_message_id") as JsonPrimitive).long)
+
+        // M4-R3-03: historyWithProvenance reports `isLive = true` on 200 and `isLive = false` on offline fallback:
+        val liveProv = repo.historyWithProvenance({ emptySet() }, { emptySet() }, { emptyMap() })
+        assertTrue(liveProv.isLive)
+        val offlineProv = throwingRepository(IOException("offline")).historyWithProvenance({ emptySet() }, { emptySet() }, { emptyMap() })
+        assertFalse(offlineProv.isLive)
+    }
+
     // ---- Test helpers & FakeCacheDao ---------------------------------------
 
     private fun okRepository(body: String): AssistantRepository =

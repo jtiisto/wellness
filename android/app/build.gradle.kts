@@ -83,6 +83,7 @@ dependencies {
     implementation(project(":feature:coach"))
     implementation(project(":feature:trends"))
     implementation(project(":feature:analysis"))
+    implementation(project(":feature:assistant"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.activity.compose)

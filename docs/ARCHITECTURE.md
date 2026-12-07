@@ -577,7 +577,14 @@ Android receives `journal`, `coach`, `analysis`, `trends`, `assistant`. In
 addition, the PWA's `filterSupportedModules` (`public/js/shared/modules-filter.js`,
 applied to both live fetch and `localStorage` fallback before `activeModuleId`
 selection and background store init) and Android's `COMPILED_FEATURE_DESTINATIONS`
-filter against compiled client screens (`android/specs/shell-modules.md`).
+filter against compiled client screens (`android/specs/shell-modules.md`). On
+Android, `"assistant"` is compiled into `COMPILED_FEATURE_DESTINATIONS` and
+`ShellModulesStore.COMPILED_DEFAULT_MODULE_IDS` (`journal`, `coach`, `analysis`,
+`trends`, `assistant`), `:feature:assistant` owns the Logbook UI (`NEW_THREAD`,
+`THREAD`, `HISTORY`) and revision-fenced `AssistantViewModel` draft/modal state
+on top of app-lived `AssistantStore` (`android/specs/assistant.md`), and
+`WellnessApp.kt` collects `AssistantEvents` at the shell level so background
+turn notifications fire regardless of the active tab.
 
 **Wire contract:**
 

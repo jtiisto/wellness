@@ -6,6 +6,7 @@ import dev.jtiisto.wellness.core.data.di.AppScope
 import dev.jtiisto.wellness.core.data.di.coreDataModule
 import dev.jtiisto.wellness.di.appModule
 import dev.jtiisto.wellness.feature.analysis.di.analysisModule
+import dev.jtiisto.wellness.feature.assistant.di.assistantModule
 import dev.jtiisto.wellness.feature.coach.di.coachModule
 import dev.jtiisto.wellness.feature.journal.di.journalModule
 import dev.jtiisto.wellness.feature.trends.di.trendsModule
@@ -34,6 +35,7 @@ class WellnessApplication : Application() {
                 coachModule,
                 trendsModule,
                 analysisModule,
+                assistantModule,
             )
         }.koin
 

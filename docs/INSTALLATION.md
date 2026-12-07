@@ -4,8 +4,9 @@
 
 - Python 3.11+ with `venv` and pip (on Ubuntu/Debian: `sudo apt install python3-venv`)
 - Node.js 18+ — the git hooks run the PWA's JS unit tests (`node --test test/js/*.test.js`); no npm packages are needed
-- Claude Code CLI (for the Analysis module)
+- Claude Code CLI (for the Analysis module; Assistant also detects `claude`, `codex`, and `agy` on `PATH`)
 - FastMCP 4.x (in `requirements.txt`) for MCP servers
+- `markdown-it-py` (in `requirements.txt`) for Assistant GFM proposal parsing
 - NumPy (in `requirements.txt`) for the HR analysis CLI
 - matplotlib — **optional**, charts only (see below)
 
@@ -172,11 +173,24 @@ Hook results (exit code + parsed key/value data) are stored in `coach.db` and li
 
 ### LLM directory configuration
 
-The Analysis module invokes Claude Code CLI in a specific working directory so it has access to MCP server configurations. This directory is resolved in order:
+The Analysis and Assistant modules invoke AI CLIs in a specific working directory so they inherit MCP server configurations and project instructions. This directory is resolved in order:
 
-1. `ANALYSIS_LLM_DIR` environment variable
-2. `.llm-dir` file in the wellness project root (written by the deploy script)
-3. Falls back to the parent of the wellness directory
+1. `ASSISTANT_LLM_DIR` environment variable (Assistant module only)
+2. `ANALYSIS_LLM_DIR` environment variable (shared by Analysis and Assistant)
+3. `.llm-dir` file in the wellness project root (written by the deploy script)
+4. Falls back to the parent of the wellness directory
+
+### Assistant module (server)
+
+The Assistant module powers multi-turn conversational coaching and two-phase workout-plan editing on the native Android client (`GET /api/modules?client=android`; omitted from the PWA tab list).
+
+| Variable / File | Default | Description |
+|-----------------|---------|-------------|
+| `ASSISTANT_DB_PATH` | `data/assistant.db` | SQLite database storing threads, messages, active-turn leases, and idempotency receipts. |
+| `ASSISTANT_CONFIG_PATH` | `$XDG_CONFIG_HOME/wellness/assistant.json` (`~/.config/wellness/assistant.json`) | Optional JSON config setting `default_provider` (`agy` / `claude` / `codex`), `turn_timeout_sec` (`1..3600`, default `360`), `providers.<id>` (`label`, `default_model`, `models`), `starters` (custom/override starter prompts merged with built-ins), and `external_mcp_servers`. |
+| `ASSISTANT_AGY_BIN`, `ASSISTANT_CLAUDE_BIN`, `ASSISTANT_CODEX_BIN` | `PATH`, then `~/.local/bin/<provider>` | Optional explicit CLI binary path override per provider (when set in the environment, only that path is checked). |
+
+`GET /api/assistant/config` resolves each provider binary via `ASSISTANT_<PROVIDER>_BIN` > `PATH` > `~/.local/bin/<provider>`, so any subset of installed CLIs works out of the box. Standard read-only turns atomically publish an identity-stamped `<COACH_DB_PATH>.assistant_ro_guard` file (`boot_id`, `server_pid`, `server_birth_id`, `child_pgid`, `child_birth_id`); `coach_mcp` checks this guard fail-closed before opening `coach.db` for writes, while explicit `Apply` turns (`action: "apply"`, or retrying/recovering a failed `Apply` turn) omit the read-only guard so approved plan edits can proceed.
 
 ---
 

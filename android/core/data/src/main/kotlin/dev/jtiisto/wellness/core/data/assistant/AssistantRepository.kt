@@ -31,6 +31,11 @@ sealed interface OpenThreadReadResult {
     data class Cached(val detail: ThreadDetailDto) : OpenThreadReadResult
 }
 
+data class AssistantHistoryReadResult(
+    val rows: List<ThreadSummaryDto>,
+    val isLive: Boolean,
+)
+
 /** Sticky device-local provider/model selection stored in `payload_cache("assistant", "ui_prefs")`. */
 @Serializable
 data class AssistantUiPrefsDto(
@@ -116,15 +121,37 @@ class AssistantRepository(
     suspend fun history(
         deletedIds: Set<Long> = emptySet(),
         keepIds: Set<Long> = emptySet(),
+        consumedProposals: Map<Long, Set<Long>> = emptyMap(),
     ): List<ThreadSummaryDto> = history(
         currentDeletedIds = { deletedIds },
         currentKeepIds = { keepIds },
+        currentConsumedProposals = { consumedProposals },
     )
 
     suspend fun history(
         currentDeletedIds: suspend () -> Set<Long>,
         currentKeepIds: suspend () -> Set<Long>,
-    ): List<ThreadSummaryDto> {
+    ): List<ThreadSummaryDto> = history(
+        currentDeletedIds = currentDeletedIds,
+        currentKeepIds = currentKeepIds,
+        currentConsumedProposals = { emptyMap() },
+    )
+
+    suspend fun history(
+        currentDeletedIds: suspend () -> Set<Long>,
+        currentKeepIds: suspend () -> Set<Long>,
+        currentConsumedProposals: suspend () -> Map<Long, Set<Long>>,
+    ): List<ThreadSummaryDto> = historyWithProvenance(
+        currentDeletedIds = currentDeletedIds,
+        currentKeepIds = currentKeepIds,
+        currentConsumedProposals = currentConsumedProposals,
+    ).rows
+
+    suspend fun historyWithProvenance(
+        currentDeletedIds: suspend () -> Set<Long>,
+        currentKeepIds: suspend () -> Set<Long>,
+        currentConsumedProposals: suspend () -> Map<Long, Set<Long>>,
+    ): AssistantHistoryReadResult {
         val mySeq = historyRequestSeq.incrementAndGet()
         val raw = try {
             api.threads()
@@ -133,34 +160,50 @@ class AssistantRepository(
         } catch (error: Throwable) {
             return historyMutex.withLock {
                 val activeDeleted = currentDeletedIds()
+                val activeConsumed = currentConsumedProposals()
                 val serverError = (error as? AssistantHttpException)?.isServerError == true
                 val inMemory = latestCommittedHistoryDtos
-                if (inMemory != null && (isNetworkError(error) || serverError)) {
-                    inMemory.filterNot { it.id in activeDeleted }
+                val base = if (inMemory != null && (isNetworkError(error) || serverError)) {
+                    inMemory
                 } else {
                     serveCached(KEY_THREAD_LIST, SUMMARY_LIST, error)
-                        .filterNot { it.id in activeDeleted }
                 }
+                AssistantHistoryReadResult(
+                    rows = sanitizeSummaryRows(base, activeDeleted, activeConsumed),
+                    isLive = false,
+                )
             }
         }
 
         val fetched = json.decodeFromString(SUMMARY_LIST, raw)
         return historyMutex.withLock {
             val activeDeleted = currentDeletedIds()
+            val activeConsumed = currentConsumedProposals()
             if (mySeq < highestCommittedHistorySeq) {
                 // Superseded by a newer overlapping history fetch that already committed:
                 // never overwrite `thread_list` or prune against stale fetched IDs!
-                return@withLock (latestCommittedHistoryDtos ?: fetched)
-                    .filterNot { it.id in activeDeleted }
+                return@withLock AssistantHistoryReadResult(
+                    rows = sanitizeSummaryRows(
+                        latestCommittedHistoryDtos ?: fetched,
+                        activeDeleted,
+                        activeConsumed,
+                    ),
+                    isLive = false,
+                )
             }
             highestCommittedHistorySeq = mySeq
 
-            val filteredDtos = fetched.filterNot { it.id in activeDeleted }
+            val filteredDtos = sanitizeSummaryRows(fetched, activeDeleted, activeConsumed)
             latestCommittedHistoryDtos = filteredDtos
-            val payloadToCache = if (filteredDtos.size == fetched.size) {
+            val needsJsonRewrite = filteredDtos.size != fetched.size ||
+                fetched.any { row ->
+                    row.proposalMessageId != null &&
+                        activeConsumed[row.id]?.contains(row.proposalMessageId) == true
+                }
+            val payloadToCache = if (!needsJsonRewrite) {
                 raw
             } else {
-                filterRawThreadListJson(raw, activeDeleted)
+                sanitizeRawThreadListJson(raw, activeDeleted, activeConsumed)
             }
             writeCache(KEY_THREAD_LIST, payloadToCache)
 
@@ -171,22 +214,76 @@ class AssistantRepository(
                 currentKeepIds = currentKeepIds,
             )
             val postPruneDeleted = currentDeletedIds()
-            filteredDtos.filterNot { it.id in postPruneDeleted }
+            val postPruneConsumed = currentConsumedProposals()
+            AssistantHistoryReadResult(
+                rows = sanitizeSummaryRows(filteredDtos, postPruneDeleted, postPruneConsumed),
+                isLive = true,
+            )
+        }
+    }
+
+    /**
+     * Marks [consumedProposalId] on [threadId] consumed inside cached `thread_list`
+     * and cached `thread_$threadId` under [historyMutex] so offline or unselected
+     * reads never expose an already-consumed proposal.
+     */
+    suspend fun markProposalConsumedInCache(threadId: Long, consumedProposalId: Long) {
+        val consumedMap = mapOf(threadId to setOf(consumedProposalId))
+        historyMutex.withLock {
+            latestCommittedHistoryDtos = latestCommittedHistoryDtos?.let { rows ->
+                sanitizeSummaryRows(rows, emptySet(), consumedMap)
+            }
+            val existingList = runCatching { cacheDao.find(MODULE, KEY_THREAD_LIST)?.payloadJson }.getOrNull()
+            if (!existingList.isNullOrBlank()) {
+                runCatching { sanitizeRawThreadListJson(existingList, emptySet(), consumedMap) }
+                    .getOrNull()
+                    ?.let { sanitized ->
+                        if (sanitized != existingList) writeCache(KEY_THREAD_LIST, sanitized)
+                    }
+            }
+            val detailKey = threadKey(threadId)
+            val existingDetail = runCatching { cacheDao.find(MODULE, detailKey)?.payloadJson }.getOrNull()
+            if (!existingDetail.isNullOrBlank()) {
+                runCatching { sanitizeRawThreadObjectJson(existingDetail, setOf(consumedProposalId)) }
+                    .getOrNull()
+                    ?.let { sanitized ->
+                        if (sanitized != existingDetail) writeCache(detailKey, sanitized)
+                    }
+            }
         }
     }
 
     /**
      * Persist an accepted terminal thread snapshot under [historyMutex] + [ServerSessionGate.withWriteLease],
-     * evaluating [stillEligible] inside [historyMutex] immediately before writing.
+     * evaluating [stillEligible] and [currentConsumedProposalsForThread] inside [historyMutex] and sanitizing
+     * any consumed proposal IDs in a single atomic `writeCache` (`M4-R3-05`).
      */
     suspend fun cacheAcceptedTerminalThread(
         threadId: Long,
         rawJson: String,
         stillEligible: suspend () -> Boolean,
+    ) = cacheAcceptedTerminalThread(
+        threadId = threadId,
+        rawJson = rawJson,
+        stillEligible = stillEligible,
+        currentConsumedProposalsForThread = { emptySet() },
+    )
+
+    suspend fun cacheAcceptedTerminalThread(
+        threadId: Long,
+        rawJson: String,
+        stillEligible: suspend () -> Boolean,
+        currentConsumedProposalsForThread: suspend () -> Set<Long>,
     ) {
         historyMutex.withLock {
             if (!stillEligible()) return@withLock
-            writeCache(threadKey(threadId), rawJson)
+            val consumedForThread = currentConsumedProposalsForThread()
+            val payloadToWrite = if (consumedForThread.isEmpty()) {
+                rawJson
+            } else {
+                runCatching { sanitizeRawThreadObjectJson(rawJson, consumedForThread) }.getOrDefault(rawJson)
+            }
+            writeCache(threadKey(threadId), payloadToWrite)
         }
     }
 
@@ -284,15 +381,65 @@ class AssistantRepository(
 
     // ---- Internal cache helpers --------------------------------------------
 
-    internal fun filterRawThreadListJson(rawJsonArray: String, deletedIds: Set<Long>): String {
+    internal fun filterRawThreadListJson(rawJsonArray: String, deletedIds: Set<Long>): String =
+        sanitizeRawThreadListJson(rawJsonArray, deletedIds, emptyMap())
+
+    internal fun sanitizeRawThreadListJson(
+        rawJsonArray: String,
+        deletedIds: Set<Long>,
+        consumedProposals: Map<Long, Set<Long>>,
+    ): String {
         val parsed = json.parseToJsonElement(rawJsonArray) as JsonArray
-        val filtered = JsonArray(
-            parsed.filterNot { element ->
-                val id = ((element as? JsonObject)?.get("id") as? JsonPrimitive)?.longOrNull
-                id != null && id in deletedIds
-            },
-        )
-        return json.encodeToString(JsonArray.serializer(), filtered)
+        val transformed = buildList {
+            for (element in parsed) {
+                val obj = element as? JsonObject
+                val id = (obj?.get("id") as? JsonPrimitive)?.longOrNull
+                if (id != null && id in deletedIds) continue
+                val propId = (obj?.get("proposal_message_id") as? JsonPrimitive)?.longOrNull
+                val isConsumed = id != null && propId != null && consumedProposals[id]?.contains(propId) == true
+                if (obj != null && isConsumed) {
+                    val rewritten = LinkedHashMap<String, kotlinx.serialization.json.JsonElement>(obj.size)
+                    for ((k, v) in obj) {
+                        if (k == "proposal_message_id") continue
+                        rewritten[k] = if (k == "proposal_open") JsonPrimitive(false) else v
+                    }
+                    add(JsonObject(rewritten))
+                } else {
+                    add(element)
+                }
+            }
+        }
+        return json.encodeToString(JsonArray.serializer(), JsonArray(transformed))
+    }
+
+    private fun sanitizeRawThreadObjectJson(
+        rawJsonObject: String,
+        consumedProposalIds: Set<Long>,
+    ): String {
+        if (consumedProposalIds.isEmpty()) return rawJsonObject
+        val obj = json.parseToJsonElement(rawJsonObject) as? JsonObject ?: return rawJsonObject
+        val propId = (obj["proposal_message_id"] as? JsonPrimitive)?.longOrNull
+        if (propId == null || propId !in consumedProposalIds) return rawJsonObject
+        val rewritten = LinkedHashMap<String, kotlinx.serialization.json.JsonElement>(obj.size)
+        for ((k, v) in obj) {
+            if (k == "proposal_message_id") continue
+            rewritten[k] = if (k == "proposal_open") JsonPrimitive(false) else v
+        }
+        return json.encodeToString(JsonObject.serializer(), JsonObject(rewritten))
+    }
+
+    private fun sanitizeSummaryRows(
+        rows: List<ThreadSummaryDto>,
+        deletedIds: Set<Long>,
+        consumedProposals: Map<Long, Set<Long>>,
+    ): List<ThreadSummaryDto> = rows.mapNotNull { row ->
+        if (row.id in deletedIds) return@mapNotNull null
+        val propId = row.proposalMessageId
+        if (propId != null && consumedProposals[row.id]?.contains(propId) == true) {
+            row.copy(proposalOpen = false, proposalMessageId = null)
+        } else {
+            row
+        }
     }
 
     private suspend fun pruneCachedThreadsLocked(
