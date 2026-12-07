@@ -14,6 +14,8 @@ import dev.jtiisto.wellness.core.data.analysis.AnalysisQueryDto
 import dev.jtiisto.wellness.core.data.analysis.ReportDetailDto
 import dev.jtiisto.wellness.core.data.analysis.ReportStatus
 import dev.jtiisto.wellness.core.data.analysis.reportStatus
+import dev.jtiisto.wellness.core.ui.markdown.MarkdownBody
+import dev.jtiisto.wellness.core.ui.markdown.parseMarkdown
 import dev.jtiisto.wellness.core.ui.theme.InkNotice
 import dev.jtiisto.wellness.core.ui.theme.InkOutlineButton
 import dev.jtiisto.wellness.core.ui.theme.LogbookSpace
@@ -21,7 +23,6 @@ import dev.jtiisto.wellness.core.ui.theme.LogbookTheme
 import dev.jtiisto.wellness.feature.analysis.AnalysisFormat
 import dev.jtiisto.wellness.feature.analysis.AnalysisUiLogic
 import dev.jtiisto.wellness.feature.analysis.TryAgainMode
-import dev.jtiisto.wellness.feature.analysis.markdown.AnalysisMarkdown
 import java.time.ZoneId
 
 /**
@@ -75,12 +76,12 @@ fun ReportViewScreen(
         // Parsing is the expensive part of drawing a report, and the body only
         // changes when the report does.
         val blocks = remember(report.responseMarkdown) {
-            AnalysisMarkdown.render(report.responseMarkdown)
+            parseMarkdown(report.responseMarkdown)
         }
         if (blocks.isEmpty()) {
             EmptyLine(text = "This report has no content.")
         } else {
-            ReportBody(blocks)
+            MarkdownBody(blocks)
         }
     }
 }

@@ -3,6 +3,7 @@ package dev.jtiisto.wellness.feature.analysis
 import dev.jtiisto.wellness.core.data.analysis.ActiveReport
 import dev.jtiisto.wellness.core.data.analysis.AnalysisQueryDto
 import dev.jtiisto.wellness.core.data.analysis.AnalysisView
+import dev.jtiisto.wellness.core.ui.markdown.MarkdownParser
 import dev.jtiisto.wellness.feature.analysis.markdown.ReportBlock
 
 /** What the "Try Again" button on a failed report is allowed to do. */
@@ -136,26 +137,13 @@ object AnalysisUiLogic {
      * everything else is measured from it. A report with no headings answers 1,
      * which costs nothing — there is nothing to rank.
      */
-    fun topHeadingLevel(blocks: List<ReportBlock>): Int = headingLevels(blocks).minOrNull() ?: 1
+    fun topHeadingLevel(blocks: List<ReportBlock>): Int = MarkdownParser.topHeadingLevel(blocks)
 
     /**
      * How far a heading sits below the report's top level: 0 renders display
      * caps over a rule, 1 body semibold, 2 and deeper body medium.
      */
-    fun headingRank(level: Int, topLevel: Int): Int =
-        (level - topLevel).coerceIn(0, DEEPEST_HEADING_RANK)
-
-    private fun headingLevels(blocks: List<ReportBlock>): List<Int> = blocks.flatMap { block ->
-        when (block) {
-            is ReportBlock.Heading -> listOf(block.level)
-            is ReportBlock.Quote -> headingLevels(block.children)
-            is ReportBlock.BulletList -> block.items.flatMap(::headingLevels)
-            is ReportBlock.OrderedList -> block.items.flatMap(::headingLevels)
-            else -> emptyList()
-        }
-    }
-
-    private const val DEEPEST_HEADING_RANK = 2
+    fun headingRank(level: Int, topLevel: Int): Int = MarkdownParser.headingRank(level, topLevel)
 }
 
 /** The three shapes a history row can wear. See [AnalysisUiLogic.historyMark]. */

@@ -28,6 +28,9 @@ import dev.jtiisto.wellness.core.data.network.ServerBootstrap
 import dev.jtiisto.wellness.core.data.network.TrendsApi
 import dev.jtiisto.wellness.core.data.network.buildHttpClient
 import dev.jtiisto.wellness.core.data.network.isNetworkError
+import dev.jtiisto.wellness.core.data.shell.ShellModulesApi
+import dev.jtiisto.wellness.core.data.shell.ShellModulesRepository
+import dev.jtiisto.wellness.core.data.shell.ShellModulesStore
 import dev.jtiisto.wellness.core.data.sync.ConnectivityMonitor
 import dev.jtiisto.wellness.core.data.sync.DebugLog
 import dev.jtiisto.wellness.core.data.sync.ForceSyncModule
@@ -86,6 +89,9 @@ private val DebugLogScope = named("debugLogScope")
  */
 val AnalysisControlContext = named("analysisControlContext")
 
+/** Single-threaded control dispatcher for [ShellModulesStore]. */
+val ShellControlContext = named("shellControlContext")
+
 /** The app's `versionName`, supplied by `:app` — the export's `client` field. */
 val AppVersionName = named("appVersionName")
 
@@ -105,6 +111,11 @@ fun coreDataModule(builtInUrl: String) = module {
     single<CoroutineContext>(AnalysisControlContext) {
         Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "analysis-control").apply { isDaemon = true }
+        }.asCoroutineDispatcher()
+    }
+    single<CoroutineContext>(ShellControlContext) {
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "shell-control").apply { isDaemon = true }
         }.asCoroutineDispatcher()
     }
 
@@ -146,6 +157,7 @@ fun coreDataModule(builtInUrl: String) = module {
     single { TrendsApi(client = get(), config = get()) }
     single { AnalysisApi(client = get(), config = get(), json = get()) }
     single { HrApi(client = get(), config = get()) }
+    single { ShellModulesApi(client = get(), config = get()) }
 
     single { ConnectivityMonitor(androidContext()) }
     single { SyncErrorEvents() }
@@ -176,6 +188,15 @@ fun coreDataModule(builtInUrl: String) = module {
             debugLog = get(),
             scope = get(AppScope),
             controlContext = get(AnalysisControlContext),
+        )
+    }
+    single { ShellModulesRepository(api = get(), cacheDao = get(), debugLog = get(), session = get(), json = get()) }
+    single {
+        ShellModulesStore(
+            repository = get(),
+            debugLog = get(),
+            scope = get(AppScope),
+            controlContext = get(ShellControlContext),
         )
     }
 
@@ -380,6 +401,7 @@ fun coreDataModule(builtInUrl: String) = module {
                 get<HrSyncStore>()::awaitQuiescence,
             ),
             stopAnalysis = get<AnalysisStore>()::stopAndJoin,
+            stopShellModules = get<ShellModulesStore>()::stopAndJoin,
             backgroundWork = SyncFlushWorker.canceller(context),
             dao = get(),
             sharedFiles = get(),

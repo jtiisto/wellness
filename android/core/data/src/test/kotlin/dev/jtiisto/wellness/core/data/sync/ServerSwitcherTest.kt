@@ -375,6 +375,82 @@ class ServerSwitcherTest {
     }
 
     @Test
+    @DisplayName("markClosed precedes stopAssistant and stopShellModules, and awaitDispatchesDrained precedes wipe")
+    fun assistantAndShellStopAfterMarkClosedBeforeDrain() = runTest {
+        Dispatchers.setMain(StandardTestDispatcher(testScheduler))
+        val gate = ServerSessionGate()
+        val dao = FakeSwitchDao()
+        val events = mutableListOf<String>()
+        val dispatchRelease = CompletableDeferred<Unit>()
+
+        val inFlightDispatch = launch {
+            gate.withDispatchTicket {
+                dispatchRelease.await()
+                events += "dispatchUnwound"
+            }
+        }
+        runCurrent()
+
+        val switcher = ServerSwitcher(
+            gate = gate,
+            schedulers = emptyList(),
+            drains = listOf { events += "drain" },
+            stopAnalysis = { events += "stopAnalysis" },
+            backgroundWork = { events += "cancelWork" },
+            dao = object : ServerSwitchDao() {
+                override suspend fun clearJournalTrackers() = dao.clearJournalTrackers()
+                override suspend fun clearJournalEntries() = dao.clearJournalEntries()
+                override suspend fun clearJournalMeta() = dao.clearJournalMeta()
+                override suspend fun clearCoachPlans() = dao.clearCoachPlans()
+                override suspend fun clearCoachLogs() = dao.clearCoachLogs()
+                override suspend fun clearCoachMeta() = dao.clearCoachMeta()
+                override suspend fun clearPayloadCache() = dao.clearPayloadCache()
+                override suspend fun clearTrendsMeta() = dao.clearTrendsMeta()
+                override suspend fun clearHrSessions() = dao.clearHrSessions()
+                override suspend fun clearHrSamples() = dao.clearHrSamples()
+                override suspend fun clearSetEvents() = dao.clearSetEvents()
+                override suspend fun clearGuideEvents() = dao.clearGuideEvents()
+                override suspend fun activate(id: Long) = dao.activate(id)
+                override suspend fun clearActive() = dao.clearActive()
+                override suspend fun deleteProfile(id: Long) = dao.deleteProfile(id)
+                override suspend fun insertLogLine(entry: DebugLogEntity) = dao.insertLogLine(entry)
+                override suspend fun switchTo(targetId: Long?, boundary: DebugLogEntity) {
+                    events += "wipe"
+                    dao.switchTo(targetId, boundary)
+                }
+            },
+            sharedFiles = SharedFileStore(root = File(cacheRoot, "shared2"), now = { 1_786_285_805_000L }),
+            stopAssistant = {
+                assertFalse(gate.isOpen, "gate.markClosed() must run before stopAssistant()")
+                events += "stopAssistant"
+                dispatchRelease.complete(Unit)
+            },
+            stopShellModules = {
+                assertFalse(gate.isOpen, "gate.markClosed() must run before stopShellModules()")
+                events += "stopShellModules"
+            },
+            now = { 1_786_285_805_000L },
+            exitApp = {},
+        )
+
+        switcher.switchTo(profile(2, "B"), fromNickname = "A")
+        inFlightDispatch.join()
+
+        assertEquals(
+            listOf(
+                "stopAssistant",
+                "stopShellModules",
+                "dispatchUnwound",
+                "drain",
+                "stopAnalysis",
+                "cancelWork",
+                "wipe",
+            ),
+            events,
+        )
+    }
+
+    @Test
     @DisplayName("switching is false until a switch is claimed, and stays true afterwards")
     fun switchingFlagIsTerminal() = switcherTest { harness ->
         assertFalse(harness.switcher.switching.value)

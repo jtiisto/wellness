@@ -4,8 +4,8 @@ import dev.jtiisto.wellness.core.data.analysis.ActiveReport
 import dev.jtiisto.wellness.core.data.analysis.AnalysisQueryDto
 import dev.jtiisto.wellness.core.data.analysis.AnalysisView
 import dev.jtiisto.wellness.core.data.analysis.ReportDetailDto
-import dev.jtiisto.wellness.feature.analysis.markdown.ReportBlock
-import dev.jtiisto.wellness.feature.analysis.markdown.ReportInline
+import dev.jtiisto.wellness.core.ui.markdown.MarkdownBlock
+import dev.jtiisto.wellness.core.ui.markdown.MarkdownInline
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -150,18 +150,18 @@ class AnalysisUiLogicTest {
 
         // The common model output: no `#` at all, sections at `##`. Those are
         // the report's top sections and must set like them.
-        val opensAtTwo = listOf(ReportBlock.Paragraph(emptyList()), heading(2), heading(4))
+        val opensAtTwo = listOf(MarkdownBlock.Paragraph(emptyList()), heading(2), heading(4))
         assertEquals(2, AnalysisUiLogic.topHeadingLevel(opensAtTwo))
 
         val nested = listOf(
-            ReportBlock.Quote(listOf(heading(3))),
-            ReportBlock.BulletList(listOf(listOf(heading(2)))),
+            MarkdownBlock.Quote(listOf(heading(3))),
+            MarkdownBlock.BulletList(listOf(listOf(heading(2)))),
         )
         assertEquals(2, AnalysisUiLogic.topHeadingLevel(nested), "a nested heading still counts")
 
         assertEquals(
             1,
-            AnalysisUiLogic.topHeadingLevel(listOf(ReportBlock.Paragraph(emptyList()))),
+            AnalysisUiLogic.topHeadingLevel(listOf(MarkdownBlock.Paragraph(emptyList()))),
             "a report with no headings has nothing to rank",
         )
     }
@@ -185,7 +185,7 @@ class AnalysisUiLogicTest {
     }
 
     private fun heading(level: Int) =
-        ReportBlock.Heading(level, listOf(ReportInline.Text("Fixture heading")))
+        MarkdownBlock.Heading(level, listOf(MarkdownInline.Text("Fixture heading")))
 
     private companion object {
         const val CREATED = "2031-03-04T09:15:00.000000Z"

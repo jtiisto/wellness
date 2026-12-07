@@ -3,40 +3,26 @@ package dev.jtiisto.wellness.core.data.sync
 import kotlinx.coroutines.CompletableDeferred
 
 /**
- * Thrown when a write is attempted after the session has closed. Not a failure
- * to recover from: the process is on its way out.
+ * Thrown when a write or guarded mutation dispatch is attempted after the
+ * session has closed. Not a failure to recover from: the process is on its way
+ * out.
  */
 class ServerSessionClosedException : IllegalStateException("the server session is closed")
 
 /**
- * A one-way latch **and a writer lease**, process-wide, guarding every
- * server-scoped Room write for the duration of a server switch.
+ * A one-way latch, **dispatch ticket fence**, and **writer lease**, process-wide,
+ * guarding server-scoped mutation dispatches and Room writes across a server
+ * switch.
  *
- * A bare "is it still open?" check is not enough, and assuming otherwise was a
- * real defect. Two things go wrong with a check:
- *
- * - **It does not cover the write.** `requireOpen()` followed by a suspending
- *   `upsert` is a check-then-act: the write is admitted, the coroutine
- *   suspends, the switch closes and wipes, and the admitted write lands
- *   afterwards.
- * - **It never saw the local mutators at all.** A coach edit suspended at
- *   `clientId()` — a DAO read, and a suspension point — resumes after the wipe
- *   and commits a dirty row belonging to the previous server. Nothing about
- *   that write is "network-to-Room", which is why a fence defined that way
- *   missed it.
- *
- * So writers take a **lease** that spans the whole write, and [close] does two
- * things: it refuses new leases, and it **waits for every outstanding one** to
- * finish before returning. When it returns, no write is in flight and none can
- * start — which is the actual precondition the wipe needs.
- *
- * A writer that acquires a nested lease after [close] has begun gets a
- * [ServerSessionClosedException] rather than a deadlock: its outer lease is
- * released by the unwinding, and the refused write is exactly the outcome
- * wanted.
- *
- * There is no reopen. A closed gate means this process is finishing; the next
- * one starts with a fresh instance.
+ * All acquisitions ([withDispatchTicket] and [withWriteLease]) share the same
+ * [lock] and [open] flag:
+ * - [markClosed] atomically flips `open = false` under [lock], refusing every
+ *   subsequent dispatch ticket and Room write lease before the switch cancels
+ *   feature scopes.
+ * - [awaitDispatchesDrained] waits for any HTTP mutation that entered
+ *   [withDispatchTicket] prior to [markClosed] to unwind after cancellation.
+ * - [close] refuses new leases and waits for every outstanding Room write lease
+ *   to finish before the wipe transaction opens.
  */
 class ServerSessionGate {
 
@@ -44,36 +30,71 @@ class ServerSessionGate {
     private var open = true
     private var outstanding = 0
     private var drained: CompletableDeferred<Unit>? = null
+    private var inFlightDispatches = 0
+    private var dispatchesDrained: CompletableDeferred<Unit>? = null
 
     val isOpen: Boolean get() = synchronized(lock) { open }
 
-    /** Outstanding leases. Diagnostics and tests only. */
+    /** Outstanding Room write leases. Diagnostics and tests only. */
     val leaseCount: Int get() = synchronized(lock) { outstanding }
 
+    /** In-flight HTTP mutation dispatches. Diagnostics and tests only. */
+    val dispatchCount: Int get() = synchronized(lock) { inFlightDispatches }
+
     /**
-     * Run [block] as the holder of a write lease.
+     * Atomically mark the session closed without waiting yet, so no new
+     * [withDispatchTicket] or [withWriteLease] can be acquired while feature
+     * scopes are being cancelled.
+     */
+    fun markClosed() {
+        synchronized(lock) {
+            open = false
+        }
+    }
+
+    /**
+     * Run [block] as the holder of a server mutation dispatch ticket.
+     *
+     * Throws [ServerSessionClosedException] if [markClosed] or [close] has
+     * already begun; otherwise holds [awaitDispatchesDrained] until [block]
+     * returns or unwinds from cancellation.
+     */
+    suspend fun <T> withDispatchTicket(block: suspend () -> T): T {
+        acquireDispatch()
+        try {
+            return block()
+        } finally {
+            releaseDispatch()
+        }
+    }
+
+    /**
+     * Terminal and idempotent for dispatch tickets: marks the gate closed and
+     * suspends until all already-admitted [withDispatchTicket] calls unwind.
+     */
+    suspend fun awaitDispatchesDrained() {
+        val waiter = synchronized(lock) {
+            open = false
+            when {
+                inFlightDispatches == 0 -> null
+                else -> dispatchesDrained ?: CompletableDeferred<Unit>().also { dispatchesDrained = it }
+            }
+        }
+        waiter?.await()
+    }
+
+    /**
+     * Run [block] as the holder of a Room write lease.
      *
      * The lease has to be taken **before** the first suspension point of the
      * write it protects — including any read the write depends on, such as
-     * `clientId()` — or the gap in front of it is the same check-then-act race
-     * this exists to close.
-     *
-     * What counts as "the write" depends on its shape. A read-modify-write
-     * (coach's day mutation) must hold the lease from its first dependent read.
-     * A self-contained mark keyed by values already in hand (HR's post-response
-     * `markSynced`) needs only the write itself fenced: the network await
-     * stays outside the lease deliberately, because a switch confirmed during
-     * it must not wait on a server round-trip — the late mark then finds the
-     * gate closed and is refused, and the row it would have marked is wiped
-     * with its table. Both shapes are load-bearing and unit-tested.
+     * `clientId()`.
      */
     suspend fun <T> withWriteLease(block: suspend () -> T): T {
         acquire()
         try {
             return block()
         } finally {
-            // Non-suspending, so a cancelled writer still gives its lease back
-            // and cannot wedge a switch that is waiting on it.
             release()
         }
     }
@@ -101,6 +122,21 @@ class ServerSessionGate {
         val finished = synchronized(lock) {
             outstanding--
             if (outstanding == 0) drained else null
+        }
+        finished?.complete(Unit)
+    }
+
+    private fun acquireDispatch() {
+        synchronized(lock) {
+            if (!open) throw ServerSessionClosedException()
+            inFlightDispatches++
+        }
+    }
+
+    private fun releaseDispatch() {
+        val finished = synchronized(lock) {
+            inFlightDispatches--
+            if (inFlightDispatches == 0) dispatchesDrained else null
         }
         finished?.complete(Unit)
     }

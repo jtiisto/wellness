@@ -65,6 +65,8 @@ class ServerSwitcher(
     private val backgroundWork: BackgroundWorkCanceller,
     private val dao: ServerSwitchDao,
     private val sharedFiles: SharedFileStore,
+    private val stopAssistant: suspend () -> Unit = {},
+    private val stopShellModules: suspend () -> Unit = {},
     private val now: () -> Long = System::currentTimeMillis,
     private val exitApp: () -> Unit = { exitProcess(0) },
 ) {
@@ -138,9 +140,14 @@ class ServerSwitcher(
      * class note for why each step cannot move.
      */
     private suspend fun quiesce() {
-        // 1. Refuse every new server-scoped write, and WAIT for the writes
-        //    already in flight — local mutators included. This is the step that
-        //    makes the wipe's precondition true rather than merely likely.
+        // 1. Atomically refuse all future dispatch tickets and Room write leases,
+        //    stop Assistant and Shell scopes so in-flight HTTP calls cancel and
+        //    unwind, await all admitted dispatch tickets, and then WAIT for
+        //    already-acquired Room write leases — local mutators included.
+        gate.markClosed()
+        stopAssistant()
+        stopShellModules()
+        gate.awaitDispatchesDrained()
         gate.close()
         // 2. No new cycles may be scheduled. Joined, not merely asked: `stop()`
         //    dispatches to the schedulers' main-confined state, and this runs

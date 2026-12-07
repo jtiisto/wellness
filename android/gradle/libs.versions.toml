@@ -74,9 +74,10 @@ kotlinx-coroutines-core = { group = "org.jetbrains.kotlinx", name = "kotlinx-cor
 kotlinx-coroutines-android = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-android", version.ref = "kotlinxCoroutines" }
 kotlinx-coroutines-test = { group = "org.jetbrains.kotlinx", name = "kotlinx-coroutines-test", version.ref = "kotlinxCoroutines" }
 
-# Markdown (Analysis reports only, :feature:analysis). BSD-2-Clause, pure JVM,
-# no renderer used — we walk the AST into a Compose model, so nothing here ever
-# produces HTML. Versions pinned exactly: a parser bump can change the AST.
+# Markdown (:core:ui, shared by Analysis reports and Assistant messages).
+# BSD-2-Clause, pure JVM, no renderer used — we walk the AST into a Compose
+# model, so nothing here ever produces HTML. Versions pinned exactly: a parser
+# bump can change the AST.
 commonmark = { group = "org.commonmark", name = "commonmark", version.ref = "commonmark" }
 commonmark-ext-gfm-tables = { group = "org.commonmark", name = "commonmark-ext-gfm-tables", version.ref = "commonmark" }
 

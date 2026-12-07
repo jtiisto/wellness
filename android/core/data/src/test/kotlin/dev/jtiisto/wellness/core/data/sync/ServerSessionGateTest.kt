@@ -147,4 +147,41 @@ class ServerSessionGateTest {
         assertFalse(gate.isOpen)
         assertTrue(ServerSessionGate().isOpen)
     }
+
+    @Test
+    @DisplayName("markClosed refuses new dispatch tickets and leases while awaitDispatchesDrained waits for active dispatches")
+    fun dispatchTicketFenceAndDrain() = runTest {
+        val gate = ServerSessionGate()
+        val release = CompletableDeferred<Unit>()
+        var drained = false
+
+        val inFlight = launch {
+            gate.withDispatchTicket {
+                release.await()
+            }
+        }
+        runCurrent()
+        assertEquals(1, gate.dispatchCount)
+
+        gate.markClosed()
+        assertFalse(gate.isOpen)
+        assertThrows<ServerSessionClosedException> { gate.withDispatchTicket { } }
+        assertThrows<ServerSessionClosedException> { gate.withWriteLease { } }
+
+        val drainWaiter = launch {
+            gate.awaitDispatchesDrained()
+            drained = true
+        }
+        runCurrent()
+        assertFalse(drained, "awaitDispatchesDrained must wait for admitted dispatch tickets")
+
+        release.complete(Unit)
+        inFlight.join()
+        drainWaiter.join()
+        assertTrue(drained)
+        assertEquals(0, gate.dispatchCount)
+
+        // Calling awaitDispatchesDrained again when empty returns immediately.
+        gate.awaitDispatchesDrained()
+    }
 }

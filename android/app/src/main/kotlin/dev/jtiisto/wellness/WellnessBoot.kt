@@ -6,6 +6,7 @@ import dev.jtiisto.wellness.core.data.di.HrScheduler
 import dev.jtiisto.wellness.core.data.di.JournalScheduler
 import dev.jtiisto.wellness.core.data.network.ServerBootstrap
 import dev.jtiisto.wellness.core.data.network.ServerResolution
+import dev.jtiisto.wellness.core.data.shell.ShellModulesStore
 import dev.jtiisto.wellness.core.data.sync.ConnectivityMonitor
 import dev.jtiisto.wellness.core.data.sync.SyncOrchestrator
 import dev.jtiisto.wellness.core.data.sync.SyncScheduler
@@ -29,6 +30,13 @@ import org.koin.core.Koin
 fun bootWellness(koin: Koin): ServerResolution {
     val resolution = koin.get<ServerBootstrap>().resolveBlocking()
     if (resolution !is ServerResolution.Resolved) return resolution
+
+    // Hydrate cached enabled modules synchronously before first composition
+    // (bounded 2s disk timeout) so Frame 1 never flashes a disabled module,
+    // then start single-flight foreground refresh.
+    val shellModules = koin.get<ShellModulesStore>()
+    shellModules.hydrateBlocking()
+    shellModules.start()
 
     // Connectivity first, so the orchestrator's first foreground event already
     // sees the right state, then every module scheduler, then the orchestrator.
