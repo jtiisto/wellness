@@ -6,6 +6,7 @@ import { signal, effect } from '@preact/signals';
 import htm from 'htm';
 import { Notifications } from './shared/notifications.js';
 import { ToolsMenu } from './shared/tools-menu.js';
+import { filterSupportedModules } from './shared/modules-filter.js';
 
 const html = htm.bind(h);
 
@@ -57,17 +58,28 @@ const ICONS = {
 
 const MODULES_CACHE_KEY = 'wellness_modules_cache';
 
+const IMPORT_MAP = {
+    journal:  () => import('./journal/JournalView.js'),
+    coach:    () => import('./coach/CoachView.js'),
+    analysis: () => import('./analysis/AnalysisView.js'),
+    trends:   () => import('./trends/TrendsView.js'),
+};
+
+const SUPPORTED_MODULE_IDS = new Set(Object.keys(IMPORT_MAP));
+
 async function loadModules() {
     try {
         const res = await fetch('/wellness/api/modules');
-        modules.value = await res.json();
+        modules.value = filterSupportedModules(await res.json(), SUPPORTED_MODULE_IDS);
         localStorage.setItem(MODULES_CACHE_KEY, JSON.stringify(modules.value));
     } catch (err) {
         console.error('Failed to load modules:', err);
         // Fall back to cached modules list (offline support)
         const cached = localStorage.getItem(MODULES_CACHE_KEY);
         if (cached) {
-            try { modules.value = JSON.parse(cached); } catch { /* corrupt cache */ }
+            try {
+                modules.value = filterSupportedModules(JSON.parse(cached), SUPPORTED_MODULE_IDS);
+            } catch { /* corrupt cache */ }
         }
     } finally {
         if (!activeModuleId.value || !modules.value.find(m => m.id === activeModuleId.value)) {
@@ -80,14 +92,7 @@ async function loadModules() {
 async function loadModuleComponent(moduleId) {
     if (moduleComponents.value[moduleId]) return;
 
-    const importMap = {
-        journal:  () => import('./journal/JournalView.js'),
-        coach:    () => import('./coach/CoachView.js'),
-        analysis: () => import('./analysis/AnalysisView.js'),
-        trends:   () => import('./trends/TrendsView.js'),
-    };
-
-    const loader = importMap[moduleId];
+    const loader = IMPORT_MAP[moduleId];
     if (loader) {
         try {
             const mod = await loader();

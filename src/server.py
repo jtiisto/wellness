@@ -18,7 +18,7 @@ from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 
-from config import get_enabled_modules, get_db_path, PUBLIC_DIR
+from config import MODULES, get_enabled_modules, get_db_path, PUBLIC_DIR
 from modules.garmin import parse_client_clock, record_client_zone
 
 logger = logging.getLogger(__name__)
@@ -425,7 +425,26 @@ def create_app(db_path_overrides=None):
     test gets a fully isolated app+DB without poking module globals. (DB-less
     modules follow the owners' env vars, so they need no override entry.)
     """
-    inner_app = FastAPI(title="Wellness", lifespan=lifespan)
+    shutdown_hooks = []
+
+    def register_shutdown(hook):
+        shutdown_hooks.append(hook)
+
+    @asynccontextmanager
+    async def app_lifespan(app):
+        # Module routers initialize their own databases in create_router()
+        try:
+            yield
+        finally:
+            for hook in reversed(shutdown_hooks):
+                try:
+                    res = hook()
+                    if asyncio.iscoroutine(res):
+                        await res
+                except Exception:
+                    logger.warning("Module shutdown hook failed", exc_info=True)
+
+    inner_app = FastAPI(title="Wellness", lifespan=app_lifespan)
 
     # The PWA is same-origin and the native client sends no Origin header, so
     # no cross-origin access is needed at all — the old wildcard let any page
@@ -444,30 +463,46 @@ def create_app(db_path_overrides=None):
         )
 
     overrides = db_path_overrides or {}
+    all_db_paths = {
+        m["id"]: overrides.get(m["id"], get_db_path(m))
+        for m in MODULES if "db_env" in m
+    }
     enabled_modules = get_enabled_modules()
     resolved_db_paths = {}
     for module in enabled_modules:
         module_path, factory_name = module["router_factory"].split(":")
         create_router = getattr(importlib.import_module(module_path), factory_name)
         if "db_env" in module:
-            db_path = overrides.get(module["id"], get_db_path(module))
+            db_path = all_db_paths[module["id"]]
             resolved_db_paths[module["id"]] = db_path
-            router = create_router(db_path)
+            if module["id"] == "assistant":
+                router = create_router(
+                    db_path,
+                    coach_db_path=all_db_paths["coach"],
+                    journal_db_path=all_db_paths["journal"],
+                    hr_db_path=all_db_paths["hr"],
+                    register_shutdown=register_shutdown,
+                )
+            else:
+                router = create_router(db_path)
         else:
             router = create_router()  # DB-less module resolves its own sources
         inner_app.include_router(router, prefix=module["api_prefix"])
 
     @inner_app.get("/api/modules")
-    def list_modules():
-        """Return list of enabled modules for the frontend.
+    def list_modules(client: str | None = None):
+        """Return list of enabled modules for the requesting frontend.
 
-        Headless modules (API-only, no PWA tab — e.g. hr) are mounted above but
-        filtered out here: they carry no name/icon/color and the frontend has no
-        component to load for them.
+        Headless modules (API-only, no tab — e.g. hr, garmin) are always
+        filtered out. Modules with `pwa: False` (e.g. assistant) are omitted on
+        the default PWA projection (`GET /api/modules`, protecting pre-deploy
+        cached PWA bundles) and included for `GET /api/modules?client=android`.
         """
+        include_non_pwa = (client == "android")
         return JSONResponse(content=[
             {"id": m["id"], "name": m["name"], "icon": m["icon"], "color": m["color"]}
-            for m in enabled_modules if not m.get("headless")
+            for m in enabled_modules
+            if not m.get("headless") and (include_non_pwa or m.get("pwa", True))
         ])
 
     inner_app.include_router(static_router)

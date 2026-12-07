@@ -1,0 +1,27 @@
+[
+  {
+    "id": 8,
+    "title": "Move workout: Move 2030-01-16 strength session to 2030-01-18",
+    "provider": "claude",
+    "status": "completed",
+    "resumable": true,
+    "proposal_open": false,
+    "coach_mutated": true,
+    "created_at": "2030-01-15T18:42:00.123456Z",
+    "updated_at": "2030-01-15T18:43:10.654321Z",
+    "model": "sonnet",
+    "forked_from_id": 7
+  },
+  {
+    "id": 7,
+    "title": "Move workout: Move 2030-01-16 strength session to 2030-01-18",
+    "provider": "codex",
+    "status": "completed",
+    "resumable": true,
+    "proposal_open": true,
+    "coach_mutated": false,
+    "created_at": "2030-01-15T18:30:00.123456Z",
+    "updated_at": "2030-01-15T18:31:05.654321Z",
+    "proposal_message_id": 12
+  }
+]

@@ -1,0 +1,11 @@
+{
+  "active": {
+    "thread_id": 7,
+    "message_id": 16,
+    "attempt_id": "22222222-3333-4444-8555-666666666663",
+    "attempt_num": 1,
+    "status": "running",
+    "action": "message",
+    "started_at": "2030-01-15T18:40:00.123456Z"
+  }
+}

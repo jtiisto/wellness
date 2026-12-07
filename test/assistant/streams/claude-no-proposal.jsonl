@@ -1,0 +1,3 @@
+{"type":"system","subtype":"init","session_id":"44444444-5555-4666-8777-888888888882","tools":["Read","Glob","Grep","Skill","mcp__hr-localdb__list_sessions"]}
+{"type":"assistant","session_id":"44444444-5555-4666-8777-888888888882","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_03","name":"mcp__hr-localdb__list_sessions","input":{"start_date":"2030-01-15"}}]}}
+{"type":"result","subtype":"success","is_error":false,"session_id":"44444444-5555-4666-8777-888888888882","result":"[ok] Latest `2030-01-15` workout feedback: steady aerobic drift within target band.","duration_ms":2950,"duration_api_ms":2710,"num_turns":2,"total_cost_usd":0.0098}

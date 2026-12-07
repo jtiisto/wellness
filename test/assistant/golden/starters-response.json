@@ -1,0 +1,47 @@
+[
+  {
+    "id": "weekly_summary",
+    "label": "Weekly summary",
+    "description": "Summarize scheduled workouts, HR captures, and recovery entries",
+    "requires_input": false
+  },
+  {
+    "id": "recovery_check",
+    "label": "Recovery check",
+    "description": "Compare latest readiness signals against upcoming scheduled load",
+    "requires_input": false,
+    "icon": "heart"
+  },
+  {
+    "id": "move_workout",
+    "label": "Move workout",
+    "description": "Move an unworked scheduled workout to a free date",
+    "requires_input": true,
+    "icon": "calendar",
+    "placeholder": "e.g., Move tomorrow's strength session to Saturday"
+  },
+  {
+    "id": "edit_plan",
+    "label": "Edit plan",
+    "description": "Adjust exercises, sets, loads, or swap movements in a plan",
+    "requires_input": true,
+    "icon": "edit",
+    "placeholder": "e.g., Swap barbell bench for dumbbell bench today"
+  },
+  {
+    "id": "workout_feedback",
+    "label": "Workout feedback",
+    "description": "Review your latest completed workout across Coach, HR strap, Garmin, and Journal",
+    "requires_input": false,
+    "icon": "activity",
+    "placeholder": "Optional note or focus question"
+  },
+  {
+    "id": "progression",
+    "label": "Progression",
+    "description": "Review recent performance and propose next-session or next-week progressions",
+    "requires_input": false,
+    "icon": "trending-up",
+    "placeholder": "Optional focus block, lift, or constraint"
+  }
+]

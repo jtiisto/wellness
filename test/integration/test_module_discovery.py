@@ -38,10 +38,28 @@ class TestListModules:
 
     def test_module_colors_are_hex(self, client):
         """Module colors should be hex color codes."""
-        resp = client.get("/api/modules")
-        for m in resp.json():
-            assert m["color"].startswith("#")
-            assert len(m["color"]) == 7  # #RRGGBB
+        for path in ("/api/modules", "/api/modules?client=android"):
+            resp = client.get(path)
+            for m in resp.json():
+                assert m["color"].startswith("#")
+                assert len(m["color"]) == 7  # #RRGGBB
+
+    def test_android_client_projection_includes_assistant(self, client):
+        """GET /api/modules?client=android includes pwa=False modules like assistant."""
+        pwa_ids = [m["id"] for m in client.get("/api/modules").json()]
+        android_resp = client.get("/api/modules?client=android")
+        assert android_resp.status_code == 200
+        android_data = android_resp.json()
+        android_ids = [m["id"] for m in android_data]
+        assert pwa_ids == ["journal", "coach", "analysis", "trends"]
+        assert android_ids == ["journal", "coach", "analysis", "trends", "assistant"]
+        assistant_entry = next(m for m in android_data if m["id"] == "assistant")
+        assert assistant_entry == {
+            "id": "assistant",
+            "name": "Assistant",
+            "icon": "message-square",
+            "color": "#34d399",
+        }
 
 
 class TestHeadlessModules:
@@ -67,10 +85,12 @@ class TestHeadlessModules:
                 assert not {"name", "icon", "color"} & m.keys()
 
     def test_visible_modules_default_to_not_headless(self):
-        """`headless` is opt-in — absent means the module has a tab."""
+        """`headless` is opt-in — absent means the module has a tab on at least one client."""
         from config import MODULES
         visible = [m for m in MODULES if not m.get("headless")]
-        assert [m["id"] for m in visible] == ["journal", "coach", "analysis", "trends"]
+        pwa_visible = [m for m in visible if m.get("pwa", True)]
+        assert [m["id"] for m in visible] == ["journal", "coach", "analysis", "trends", "assistant"]
+        assert [m["id"] for m in pwa_visible] == ["journal", "coach", "analysis", "trends"]
 
 
 class TestDisabledModules:
@@ -101,8 +121,8 @@ class TestDisabledModules:
 
     def test_empty_disabled_modules(self, monkeypatch):
         """Empty WELLNESS_DISABLED_MODULES should enable all modules
-        (6: the 4 with a tab plus headless hr and garmin)."""
+        (7: the 5 with a tab across PWA/Android plus headless hr and garmin)."""
         from config import get_enabled_modules, MODULES
         monkeypatch.setenv("WELLNESS_DISABLED_MODULES", "")
         enabled = get_enabled_modules()
-        assert len(enabled) == len(MODULES) == 6
+        assert len(enabled) == len(MODULES) == 7

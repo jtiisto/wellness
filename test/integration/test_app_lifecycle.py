@@ -34,6 +34,9 @@ def _run_import_snippet(snippet: str, db_dir: Path):
         "ANALYSIS_DB_PATH": str(db_dir / "analysis.db"),
         "HR_DB_PATH": str(db_dir / "hr.db"),
         "GARMIN_MODULE_DB_PATH": str(db_dir / "garmin.db"),
+        "ASSISTANT_DB_PATH": str(db_dir / "assistant.db"),
+        "ASSISTANT_CONFIG_PATH": str(db_dir / "no-such-assistant.json"),
+        "ASSISTANT_LLM_DIR": str(db_dir / "assistant_llm_dir"),
     }
     return subprocess.run(
         [sys.executable, "-c", snippet],
@@ -70,5 +73,5 @@ class TestImportIsSideEffectFree:
         assert result.returncode == 0, f"stderr:\n{result.stderr}"
         assert "BUILT" in result.stdout
         created = sorted(p.name for p in tmp_path.iterdir())
-        for db in ("journal.db", "coach.db", "analysis.db", "hr.db"):
+        for db in ("journal.db", "coach.db", "analysis.db", "hr.db", "assistant.db"):
             assert db in created, created

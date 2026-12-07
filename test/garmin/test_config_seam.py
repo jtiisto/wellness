@@ -52,7 +52,8 @@ class TestRegistrySeam:
         ids = [m["id"] for m in MODULES]
         assert ids[-1] == "garmin"
         visible = [m["id"] for m in MODULES if not m.get("headless")]
-        assert visible[-1] == "trends"
+        assert visible[-1] == "assistant"
+        assert ids.index("assistant") < ids.index("hr") < ids.index("garmin")
 
 
 @pytest.mark.unit

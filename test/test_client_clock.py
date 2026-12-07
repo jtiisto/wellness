@@ -192,6 +192,7 @@ class TestDisabledModule:
         monkeypatch.setenv("ANALYSIS_DB_PATH", str(tmp_path / "analysis.db"))
         monkeypatch.setenv("HR_DB_PATH", str(tmp_path / "hr.db"))
         monkeypatch.setenv("GARMIN_MODULE_DB_PATH", str(tmp_path / "garmin.db"))
+        monkeypatch.setenv("ASSISTANT_DB_PATH", str(tmp_path / "assistant.db"))
         monkeypatch.setenv("GARMIN_DB_PATH", str(tmp_path / "absent-garmy.db"))
         monkeypatch.setenv("BODYSPEC_DB_PATH", str(tmp_path / "absent-bs.db"))
         monkeypatch.setenv("QUESTY_DB_PATH", str(tmp_path / "absent-q.db"))

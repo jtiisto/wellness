@@ -1,0 +1,4 @@
+{
+  "detail": "Open proposal does not match proposal_message_id.",
+  "error_code": "stale_proposal"
+}

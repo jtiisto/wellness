@@ -1,0 +1,4 @@
+{
+  "detail": "Cannot delete a thread while a turn is running.",
+  "error_code": "thread_active"
+}

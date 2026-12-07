@@ -92,8 +92,44 @@ def tmp_garmin_module_db(tmp_path):
 
 
 @pytest.fixture(scope="function")
+def tmp_assistant_db(tmp_path):
+    """Temporary database file for the assistant module."""
+    return tmp_path / "assistant_test.db"
+
+
+@pytest.fixture(scope="function", autouse=True)
+def isolate_assistant_env(request, tmp_path_factory, monkeypatch):
+    """Pin Assistant DB, config, workspace, auth source, and CLI binaries to
+    synthetic temp paths so no test can ever touch real `data/assistant.db`,
+    `~/.config/wellness/assistant.json`, `~/.gemini/antigravity-cli/`, or spawn
+    a real paid CLI binary. Uses its own `tmp_path_factory` dir so tests that
+    assert on an empty `tmp_path` remain unaffected. Skipped for session-scoped
+    `app_server` E2E runs, which pin their own session temp directory."""
+    if "app_server" in request.fixturenames:
+        return
+
+    iso_dir = tmp_path_factory.mktemp("assistant_iso")
+    agy_src_cli = iso_dir / "agy_source_home" / ".gemini" / "antigravity-cli"
+    agy_src_cli.mkdir(parents=True, exist_ok=True)
+    (agy_src_cli / "antigravity-oauth-token").write_text("synthetic-test-oauth-token\n")
+    (agy_src_cli / "installation_id").write_text("synthetic-test-installation-id\n")
+    (agy_src_cli / "builtin").mkdir(exist_ok=True)
+
+    llm_dir = iso_dir / "assistant_llm_dir"
+    llm_dir.mkdir(exist_ok=True)
+
+    monkeypatch.setenv("ASSISTANT_DB_PATH", str(iso_dir / "assistant_autouse.db"))
+    monkeypatch.setenv("ASSISTANT_CONFIG_PATH", str(iso_dir / "no-such-assistant.json"))
+    monkeypatch.setenv("ASSISTANT_LLM_DIR", str(llm_dir))
+    monkeypatch.setenv("ASSISTANT_AGY_SOURCE_HOME", str(iso_dir / "agy_source_home"))
+    monkeypatch.setenv("ASSISTANT_AGY_BIN", str(iso_dir / "no-such-agy"))
+    monkeypatch.setenv("ASSISTANT_CLAUDE_BIN", str(iso_dir / "no-such-claude"))
+    monkeypatch.setenv("ASSISTANT_CODEX_BIN", str(iso_dir / "no-such-codex"))
+
+
+@pytest.fixture(scope="function")
 def test_app(tmp_path, tmp_journal_db, tmp_coach_db, tmp_analysis_db, tmp_hr_db,
-             tmp_garmin_module_db, monkeypatch):
+             tmp_garmin_module_db, tmp_assistant_db, monkeypatch):
     """
     Create a test FastAPI app with isolated databases for all modules.
 
@@ -148,6 +184,7 @@ def test_app(tmp_path, tmp_journal_db, tmp_coach_db, tmp_analysis_db, tmp_hr_db,
     monkeypatch.setenv("ANALYSIS_DB_PATH", str(tmp_analysis_db))
     monkeypatch.setenv("HR_DB_PATH", str(tmp_hr_db))
     monkeypatch.setenv("GARMIN_MODULE_DB_PATH", str(tmp_garmin_module_db))
+    monkeypatch.setenv("ASSISTANT_DB_PATH", str(tmp_assistant_db))
     # Point trends' external sources at NONEXISTENT tmp paths so no test can
     # ever read the developer's real ~/.garmy/health.db or
     # ~/.bodyspecy/bodyspec.db; the endpoints' available:false paths are the
@@ -180,6 +217,7 @@ def test_app(tmp_path, tmp_journal_db, tmp_coach_db, tmp_analysis_db, tmp_hr_db,
         "analysis": tmp_analysis_db,
         "hr": tmp_hr_db,
         "garmin": tmp_garmin_module_db,
+        "assistant": tmp_assistant_db,
     })
 
     yield app

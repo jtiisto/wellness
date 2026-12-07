@@ -1,0 +1,6 @@
+{"event":"init","conversation_id":"33333333-4444-4555-8666-777777777771","timestamp":"2030-01-15T18:30:01.000000Z"}
+{"event":"step_update","step_type":"thinking","state":"ACTIVE"}
+{"event":"step_update","step_type":"tool","state":"ACTIVE","tool_name":"mcp(coach-localdb/get_workout_plan)","tool_info":{"name":"mcp(coach-localdb/get_workout_plan)","parameters":{"start_date":"2030-01-16","end_date":"2030-01-18"}}}
+{"event":"step_update","step_type":"tool","state":"COMPLETED","tool_name":"mcp(coach-localdb/get_workout_plan)"}
+{"event":"step_update","step_type":"tool","state":"ACTIVE","tool_info":{"name":"read_file","parameters":{"Path":"/workspace/plans/block_a.md"}}}
+{"event":"result","result":{"status":"SUCCESS","conversation_id":"33333333-4444-4555-8666-777777777771","response":"[ok] Checked `2030-01-16` and `2030-01-18`: `2030-01-16` is unworked and `2030-01-18` is free.\n\nProposed change: move `2030-01-16` strength session to `2030-01-18`.\n\n[proposal]","usage":{"input_tokens":1820,"output_tokens":145},"duration_seconds":3.42,"num_turns":2}}

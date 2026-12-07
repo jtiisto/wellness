@@ -1,0 +1,6 @@
+{
+  "detail": "A turn is already in progress.",
+  "error_code": "busy",
+  "active_thread_id": 7,
+  "active_attempt_id": "22222222-3333-4444-8555-666666666663"
+}

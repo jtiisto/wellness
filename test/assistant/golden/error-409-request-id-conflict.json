@@ -1,0 +1,4 @@
+{
+  "detail": "client_request_id was already used with different request parameters.",
+  "error_code": "request_id_conflict"
+}

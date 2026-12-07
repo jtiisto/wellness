@@ -1,0 +1,2 @@
+{"type":"system","subtype":"init","session_id":"44444444-5555-4666-8777-888888888883"}
+{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"44444444-5555-4666-8777-888888888883","result":"Synthetic upstream API rate limit"}

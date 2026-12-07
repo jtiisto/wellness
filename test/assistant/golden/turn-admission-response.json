@@ -1,0 +1,8 @@
+{
+  "thread_id": 7,
+  "message_id": 12,
+  "attempt_id": "22222222-3333-4444-8555-666666666660",
+  "attempt_num": 1,
+  "started_at": "2030-01-15T18:30:00.123456Z",
+  "status": "pending"
+}

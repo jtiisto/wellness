@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from modules.assistant_gate import check_coach_ro_guard
+
 from .config import MCPConfig
 
 # Default DB path: ../../data/coach.db relative to this file's directory
@@ -30,6 +32,7 @@ class SQLiteConnection:
         if self.read_only:
             self.conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
         else:
+            check_coach_ro_guard(self.db_path)
             self.conn = sqlite3.connect(self.db_path)
         self.conn.row_factory = sqlite3.Row
         self.conn.execute("PRAGMA busy_timeout = 5000")
@@ -50,6 +53,8 @@ class DatabaseManager:
 
     def get_connection(self, read_only: bool = True):
         """Get database connection."""
+        if not read_only:
+            check_coach_ro_guard(self.config.db_path)
         return SQLiteConnection(self.config.db_path, read_only=read_only)
 
     def execute_query(

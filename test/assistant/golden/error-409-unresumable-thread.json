@@ -1,0 +1,4 @@
+{
+  "detail": "Thread does not have a resumable provider session.",
+  "error_code": "unresumable_thread"
+}

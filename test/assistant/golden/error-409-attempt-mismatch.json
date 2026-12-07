@@ -1,0 +1,4 @@
+{
+  "detail": "expected_attempt_id does not match the thread's latest attempt.",
+  "error_code": "attempt_mismatch"
+}

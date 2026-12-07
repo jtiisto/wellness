@@ -1,0 +1,33 @@
+{
+  "default_provider": "agy",
+  "turn_timeout_sec": 360,
+  "providers": [
+    {
+      "id": "agy",
+      "label": "Antigravity",
+      "available": true,
+      "models": [
+        "gemini-4-carbon-high",
+        "gemini-4-carbon-medium",
+        "gemini-4-neon-high"
+      ],
+      "default_model": "gemini-4-carbon-high"
+    },
+    {
+      "id": "claude",
+      "label": "Claude",
+      "available": true,
+      "models": [
+        "sonnet",
+        "opus"
+      ],
+      "default_model": "sonnet"
+    },
+    {
+      "id": "codex",
+      "label": "Codex",
+      "available": false,
+      "models": []
+    }
+  ]
+}

@@ -2,32 +2,32 @@
 
 ## Overview
 
-Wellness is a modular, self-hosted health application: four user-facing modules plus one headless (API-only) module, sharing a unified backend, and **two full clients** — an offline-capable PWA and a native Android app — speaking the same protocols against the same server. A module owns its own SQLite database, API router, sync protocol, and frontend state — with two deliberate, documented departures: Trends owns no database (it reads the others' through read-only accessors), and HR has no PWA surface at all (its writing client is the Android app; its readers are a CLI and an MCP server).
+Wellness is a modular, self-hosted health application: five user-facing modules plus two headless (API-only) modules, sharing a unified backend, and **two clients** — an offline-capable PWA (focused on Journal, Coach, Trends, and Analysis) and a native Android app — speaking the same protocols against the same server. A module owns its own SQLite database, API router, sync protocol, and frontend state — with deliberate, documented departures: Trends owns no database (it reads the others' through read-only accessors), Assistant has an Android tab and no PWA surface (plus a read-only `coach.db` plan-watermark check), HR has no tab on either client (its writing client is the Android app; its readers are a CLI and an MCP server), and Garmin is a headless command surface with a one-table device-clock DB.
 
 ```
   ┌──────────────────────────────┐      ┌──────────────────────────────┐
   │         PWA Frontend         │      │    Native Android client     │
-  │  Journal · Coach · Trends ·  │      │  Journal · Coach · Trends ·  │
-  │           Analysis           │      │  Analysis · Tools            │
+  │  Journal · Coach · Analysis ·│      │  Journal · Coach · Analysis ·│
+  │            Trends            │      │  Trends · Assistant · Tools  │
   │   LocalForage (IndexedDB)    │      │  Room (SQLite) · BLE strap   │
   └───────────────┬──────────────┘      └───────────────┬──────────────┘
           HTTP sync / fetch                HTTP sync / fetch + HR batch POST
                   │                                     │
 ┌─────────────────┼─────────────────────────────────────┼───────────────┐
 │                 ▼                                     ▼               │
-│  ┌─────────┐ ┌───────┐ ┌────────┐ ┌──────────┐ ┌────────────────┐     │
-│  │  /api/  │ │ /api/ │ │ /api/  │ │  /api/   │ │    /api/hr     │     │
-│  │ journal │ │ coach │ │ trends │ │ analysis │ │   (headless)   │     │
-│  └────┬────┘ └───┬───┘ └────┬───┘ └────┬─────┘ └───────┬────────┘     │
-│  journal.db  coach.db    (no DB —  analysis.db       hr.db            │
-│                          read-only     │                              │
-│                          accessors)  Claude Code CLI                  │
-│                                        │                              │
-│                             ┌──────────┴─────────┐                    │
-│                             │     MCP Tools      │                    │
-│                             │  journal · coach   │                    │
-│                             │    hr · garmin     │                    │
-│                             └────────────────────┘                    │
+│  ┌─────────┐ ┌───────┐ ┌────────┐ ┌───────────┐ ┌──────────┐ ┌──────┐ │
+│  │  /api/  │ │ /api/ │ │ /api/  │ │   /api/   │ │  /api/   │ │ /api │ │
+│  │ journal │ │ coach │ │ trends │ │ assistant │ │ analysis │ │ /hr  │ │
+│  └────┬────┘ └───┬───┘ └────┬───┘ └─────┬─────┘ └────┬─────┘ └──┬───┘ │
+│  journal.db  coach.db    (no DB —  assistant.db  analysis.db   hr.db  │
+│                          read-only      │            │                │
+│                          accessors)   agy · claude · codex CLI        │
+│                                              │                        │
+│                                   ┌──────────┴─────────┐              │
+│                                   │     MCP Tools      │              │
+│                                   │  journal · coach   │              │
+│                                   │    hr · garmin     │              │
+│                                   └────────────────────┘              │
 │                        FastAPI + Uvicorn                              │
 └────────────────────────────────────────────────────────────────────────┘
 ```
@@ -38,8 +38,9 @@ Wellness is a modular, self-hosted health application: four user-facing modules 
 |---|---|---|
 | Stack | Preact + Signals + HTM, no build step | Kotlin, Jetpack Compose, Room, Ktor |
 | Offline store | LocalForage (IndexedDB) | Room, `isDirty` + `dirtyGeneration` flags |
-| Tabs | Journal · Coach · Trends · Analysis, plus a Tools menu (force sync, data export, debug log) | The same four, plus a **Tools** tab: the menu's functions plus a **server address book** (multi-server switching) and **HR-strap pairing** — the two genuinely client-exclusive pieces |
+| Tabs | Server `GET /api/modules` (default PWA projection excludes `"pwa": False` entries, plus `public/js/app.js` filters against `importMap` on both live fetch and `localStorage` fallback: Journal · Coach · Analysis · Trends), plus a Tools menu (force sync, data export, debug log) | Server `GET /api/modules?client=android` filtered to compiled Android screens (`Journal · Coach · Analysis · Trends · Assistant` in `config.MODULES` order — typically 4 + **Tools** when `analysis` is disabled in prod; horizontally scrollable when >5 total tabs), plus **Tools** (sync/export/logs, **server address book**, **HR-strap pairing**) |
 | HR capture | — | The only capture client: Garmin chest strap over BLE → the `/api/hr` batch endpoints |
+| Interactive AI | One-shot Analysis reports only | **Assistant** (multi-turn interactive threads across `agy` / `claude` / `codex`, starters, propose-then-`Apply`, auto Coach sync) plus Analysis |
 | Report status markers | Wire tokens render as emoji | The same tokens render as monochrome ink marks + mono words |
 | Visual design | Dark-theme CSS | The Logbook design language (paper/ink). Authority: `docs/conventions/logbook-design.md`, a generated mirror of the shared conventions module; implementation: `android/specs/logbook-design-system.md` |
 
@@ -55,7 +56,7 @@ Everything protocol-level is **identical by construction**, not by coincidence: 
 
 **No ORM.** All database access uses raw SQLite3 with parameterized queries and context managers. Schema migrations are handled defensively with `CREATE TABLE IF NOT EXISTS` and `ALTER TABLE ADD COLUMN` wrapped in try/except.
 
-**AI as a service, not a dependency.** The Analysis module is the only component that depends on external AI. It invokes Claude Code CLI as a subprocess, meaning the rest of the app functions without any AI infrastructure.
+**AI as a service, not a dependency.** The Analysis and Assistant modules are the only components that depend on external AI. They invoke local AI CLIs (`agy`, `claude`, `codex`) as subprocesses, meaning the rest of the app functions without any AI infrastructure.
 
 ## Sync
 
@@ -550,11 +551,718 @@ The Analysis module has no bidirectional sync protocol — all authoritative sta
 5. Report is stored in `analysis.db` and displayed in the UI
 
 **Runtime toggle.** Analysis is enabled by default, like every module. A
-deployment that prefers Trends (below) for glanceable stats and interactive
-LLM sessions for interpretation can switch it off with
+deployment that prefers Trends (below) for glanceable stats and Assistant for
+interactive coaching sessions can switch it off with
 `WELLNESS_DISABLED_MODULES=analysis`, which unmounts its routes (API 404s),
 drops it from `/api/modules` (no tab), and skips its startup recovery. The
 module stays maintained and tested regardless of the toggle.
+
+### Assistant: Multi-Turn Interactive Sessions (Android + Server)
+
+Assistant is the interactive counterpart to Trends and Coach: multi-turn AI
+threads for moving/rescheduling workouts, making targeted LLM-guided edits to
+workout plans (including mid-workout swaps on already-logged days), getting
+post-workout feedback across Coach logs + HR strap captures + Garmin metrics,
+and running multi-step workout progression with back-and-forth adjustments
+before writing changes to `coach.db` and `llm_dir` markdown plan files.
+
+**Client surface & legacy-safe discovery.** Assistant owns `data/assistant.db`
+and mounts at `/api/assistant` with a `MODULES` entry after `trends` (`id:
+"assistant"`, `name: "Assistant"`, `icon: "message-square"`, `color:
+"#34d399"`, `"pwa": False`). `GET /api/modules` (no query param — called by the
+PWA, including any pre-deploy cached service-worker bundle) filters `not
+m.get("headless") and m.get("pwa", True)` and keeps returning the 4 PWA tabs,
+while `GET /api/modules?client=android` filters only `not m.get("headless")` so
+Android receives `journal`, `coach`, `analysis`, `trends`, `assistant`. In
+addition, the PWA's `filterSupportedModules` (`public/js/shared/modules-filter.js`,
+applied to both live fetch and `localStorage` fallback before `activeModuleId`
+selection and background store init) and Android's `COMPILED_FEATURE_DESTINATIONS`
+filter against compiled client screens (`android/specs/shell-modules.md`).
+
+**Wire contract:**
+
+- **`snake_case` JSON throughout**, matching Trends and Garmin.
+- **Optional keys are omitted, never null.** Response payloads are assembled
+  explicitly rather than dumping raw SQLite dicts, so absent optionals (`model`,
+  `default_model`, `icon`, `placeholder`, `forked_from_id`,
+  `proposal_message_id`, `progress_step`, `error_message`, `completed_at`,
+  `response_markdown`, `active`) are omitted on the wire. Required booleans and
+  scalars (`turn_timeout_sec`, `models`, `requires_input`, `resumable`,
+  `proposal_open`, `coach_mutated`, `action`, `attempt_id`, `attempt_num`,
+  `started_at`) are **always emitted**.
+- **Empty mutation bodies:** `/stop` requires `{attempt_id}` and `/retry`
+  requires `{expected_attempt_id}` (`422` if omitted). `/dismiss-proposal`
+  accepts `{proposal_message_id?}` (`{}` or empty body parses as omitted and
+  returns `409 stale_proposal`; Android always sends `{proposal_message_id}`).
+- **Status markers** in `response_markdown` use the shared `[ok]` / `[watch]` /
+  `[act]` wire vocabulary (`src/modules/status_markers.py`, read-time
+  normalization shared with Analysis).
+
+**Endpoints (`200` on GET / `/stop` / `/dismiss-proposal` / `DELETE`; `201` on turn admissions):**
+
+| Method | Path | Request → Response |
+|--------|------|--------------------|
+| `GET` | `/api/assistant/config` | → `{default_provider, turn_timeout_sec, providers: [{id, label, available, default_model?, models[]}]}` |
+| `GET` | `/api/assistant/starters` | → `[{id, label, description, icon?, requires_input, placeholder?}]` |
+| `GET` | `/api/assistant/active` | → `{active?: {thread_id, message_id, attempt_id, attempt_num, status, action, started_at}}` (`{}` when idle; runs orphan settlement first) |
+| `GET` | `/api/assistant/attempts/{attempt_id}` | → `{attempt_id, thread_id, message_id, status, coach_mutated}` (`404 attempt_not_found`; reads `attempt_receipts` and live `messages` in one `read_transaction` snapshot) |
+| `GET` | `/api/assistant/threads` | → newest-50 by `updated_at DESC, id DESC`: `[{id, title, provider, model?, forked_from_id?, status, resumable, proposal_open, proposal_message_id?, coach_mutated, created_at, updated_at}]` |
+| `POST` | `/api/assistant/threads` | `{client_request_id?, provider?, model?, starter_id?, sync_note?, message?}` → `201 {thread_id, message_id, attempt_id, attempt_num, started_at, status: "pending"}` |
+| `GET` | `/api/assistant/threads/{id}` | → `{id, title, provider, model?, forked_from_id?, status, resumable, proposal_open, proposal_message_id?, coach_mutated, created_at, updated_at, messages: [...]}` (runs orphan settlement first; single read snapshot) |
+| `POST` | `/api/assistant/threads/{id}/messages` | `{client_request_id?, action?: "message" \| "apply", proposal_message_id?, sync_note?, message?}` → `201 {thread_id, message_id, attempt_id, attempt_num, started_at, status: "pending"}` |
+| `POST` | `/api/assistant/threads/{id}/stop` | `{attempt_id}` → `200 {status, attempt_id, coach_mutated}` |
+| `POST` | `/api/assistant/threads/{id}/retry` | `{client_request_id?, expected_attempt_id, sync_note?}` → `201 {thread_id, message_id, attempt_id, attempt_num, started_at, status: "pending"}` |
+| `POST` | `/api/assistant/threads/{id}/fork` | `{client_request_id?, provider, model?, action: "message" \| "apply" \| "recover", proposal_message_id?, expected_attempt_id?, sync_note?, message?}` → `201 {thread_id, message_id, attempt_id, attempt_num, started_at, status: "pending"}` |
+| `POST` | `/api/assistant/threads/{id}/dismiss-proposal` | `{proposal_message_id?}` → `200 {proposal_open: false}` |
+| `DELETE` | `/api/assistant/threads/{id}` | → `200 {deleted: true}` (`409` while a turn in the thread is `pending`/`running`) |
+
+**Message & thread invariants:**
+- Ordinals are `0`-indexed per thread: Turn 1 creates user `ordinal = 0`
+  (`status = "completed"`, `attempt_id = ""`, `attempt_num = 1`, `started_at =
+  created_at`) and assistant `ordinal = 1` (`display_text = ""`, `status =
+  "pending"`, `attempt_id = <uuid>`, `attempt_num = 1`, `started_at =
+  created_at`); Turn `k` creates user `2k-2` and assistant `2k-1`.
+- Each item in `messages[]` carries `{id, ordinal, role, action, display_text,
+  attempt_id, attempt_num, status, coach_mutated, created_at, started_at}` plus
+  optional `response_markdown`, `progress_step`, `error_message`, `completed_at`.
+  (`prompt_sent`, `consumed_proposal_id`, `proposal_snapshot_text`, `runner_pgid`,
+  `runner_birth_id`, `runner_boot_id`, and `cli_metadata` stay server-internal.)
+- `threads.provider_session_id` is written **only** when Turn 1 settles as
+  `completed` (and never rotated on later turns; a resumed turn only echoes the
+  same ID). Thread `status` equals its latest assistant message's `status`
+  (`"pending" | "running" | "completed" | "failed" | "cancelled"`); thread
+  `resumable` is `true` iff `provider_session_id` is non-null.
+- Thread `proposal_open` is `open_proposal_message_id is not None` (emitting
+  `proposal_message_id` when `true`). Thread `coach_mutated` is a sticky boolean
+  (`true` once **any** attempt on the thread mutates Coach plans, preserved
+  across later retries). Every turn admission, completion, and orphan settlement
+  updates `threads.updated_at` so retried older threads rise to position 0 of
+  `GET /threads`.
+
+**Structured error envelopes & precedence:**
+1. **Stateless syntactic checks run FIRST, followed by speculative prompt preparation (errors deferred until dedup misses) and `request_dedup` lookup as the FIRST SQL statement inside `BEGIN IMMEDIATE`:**
+   - Stateless checks validate JSON types, UUID syntax on `client_request_id`, NUL-byte absence on all request string fields, and raw field length ceilings (`message <= 16,000` chars, `sync_note <= 1,000` chars).
+   - Speculative prompt preparation reads current DB/config state outside the write lock to build `(composed_prompt, deferred_error)` — **capturing** any domain/composition failure (`404 thread_not_found`, `404 starter_not_found`, `409 stale_proposal`, `409 attempt_mismatch`, `409 invalid_retry_state`, `409 unresumable_thread`, `422 validation_error` on `> 96 KiB` composed UTF-8 prompt or unavailable `provider`/`model`) in `deferred_error` instead of raising before `request_dedup`.
+   - Inside `BEGIN IMMEDIATE`, statement 1 queries non-expired `request_dedup` by `client_request_id`: a matching `(method_path, payload_hash)` replays the immutable stored `201` `receipt_json` verbatim — **even if** `deferred_error` was set because the proposal was already consumed, a retry succeeded, or the source/target thread was later deleted — and two concurrent identical requests serialize cleanly on `BEGIN IMMEDIATE` so the second hits the first's committed `request_dedup` row; a mismatched `(method_path, payload_hash)` raises `409 request_id_conflict`.
+2. **Input, existence, & full-prompt validation (`404` / `422`) runs SECOND (on `request_dedup` miss inside `BEGIN IMMEDIATE`):** if `deferred_error` is set, the transaction rolls back and raises it; otherwise mutable DB inputs used to compose the prompt (`open_proposal_message_id`, `expected_attempt_id`, `resumable`, transcript tail) are re-verified inside `BEGIN IMMEDIATE` (recomputing and re-checking the `96 KiB` UTF-8 ceiling if concurrent state changed before lock acquisition, rolling back with `404`/`422`/`409` on failure).
+3. **Domain state & single-flight (`409`) runs THIRD** inside `BEGIN IMMEDIATE`.
+
+Every domain `404`/`409`/`422` returns `{"detail": "<human message>",
+"error_code": "<code>", ...}` at the JSON root (distinguishing a domain `404`
+from FastAPI's bare `{"detail": "Not Found"}` when
+`WELLNESS_DISABLED_MODULES=assistant` unmounts the router):
+- `404`: `thread_not_found`, `starter_not_found`, `attempt_not_found`.
+- `409`:
+  - `busy`: `{"detail": "A turn is already in progress.", "error_code": "busy", "active_thread_id": <int>, "active_attempt_id": "<uuid>"}`.
+  - `stale_proposal`: `proposal_message_id` missing or unequal to
+    `threads.open_proposal_message_id` on `apply` (`/messages` or `/fork`) or
+    `/dismiss-proposal`.
+  - `unresumable_thread`: `/messages` called on a thread with `resumable ==
+    false`.
+  - `invalid_retry_state`: `/retry` (or `/fork` with `action == "recover"`)
+    called when the thread's latest assistant message is not in
+    `('failed', 'cancelled')`.
+  - `attempt_mismatch`:
+    - on `/retry` or `/fork(action="recover")`: `expected_attempt_id` does not
+      equal the thread's latest assistant message's `attempt_id` (prevents a
+      stale device from retrying a newer failed `Apply` turn it never displayed);
+    - on `/stop`: `attempt_id` is neither the active/DB attempt on `thread_id`
+      nor a retained `attempt_receipts` entry with `receipt.thread_id ==
+      thread_id`. (Lookup order on `/stop`: check `attempt_receipts` first — if
+      found with `receipt.thread_id == id`, return idempotent `200` even if the
+      thread was later deleted; if `receipt.thread_id != id`, return `409
+      attempt_mismatch`; if absent from `attempt_receipts`, check `threads` →
+      `404 thread_not_found` if no thread `id` exists, else check live/DB
+      message on `id` → `409 attempt_mismatch` if `attempt_id` differs,
+      including expired >7d receipts.)
+  - `stop_in_progress`: `/stop` could not complete or confirm terminal
+    settlement within its strict `3.5s` budget (whether waiting on an initial
+    read or `coordinator.lock` — in which case cancellation may not have been
+    recorded yet — or waiting on process-group shutdown, pipe cleanup, `agy`
+    `*.md` sync-back, the post-turn `coach.db` digest, or the final
+    `BEGIN IMMEDIATE` receipt commit). `.assistant_ro_guard` stays active
+    through `VERIFIED_GONE`, pipe cleanup, `agy` sync-back, and the `coach.db`
+    digest and is unlinked inside the coordinator lock immediately before the
+    final receipt commit, while the **single-flight slot** stays occupied and
+    `done_event` stays unset until that final receipt commit completes; clients
+    keep polling and allow retrying `Stop`.
+  - `request_id_conflict`: `client_request_id` reused with a different
+    `method_path` or `payload_hash`.
+  - `thread_active`: `DELETE /threads/{id}` while a message in the thread is
+    `pending` or `running`.
+- `422` (`validation_error`, plus FastAPI's standard schema `422` array for
+  malformed types, e.g. missing `attempt_id` on `/stop` or missing
+  `expected_attempt_id` on `/retry`).
+
+**Data model (`assistant.db`, migration 1 — `messages.started_at` persisted and updated on `/retry`):**
+```sql
+threads  (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
+          provider TEXT NOT NULL, model TEXT, provider_session_id TEXT,
+          starter_id TEXT, forked_from_id INTEGER,
+          open_proposal_message_id INTEGER, coach_mutated INTEGER NOT NULL,
+          created_at TEXT NOT NULL, updated_at TEXT NOT NULL)
+messages (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id INTEGER NOT NULL,
+          ordinal INTEGER NOT NULL, role TEXT NOT NULL, action TEXT NOT NULL,
+          consumed_proposal_id INTEGER, proposal_snapshot_text TEXT,
+          display_text TEXT NOT NULL, intent_body TEXT, prior_pairs_json TEXT,
+          prompt_sent TEXT, response_markdown TEXT, attempt_id TEXT NOT NULL,
+          attempt_num INTEGER NOT NULL, status TEXT NOT NULL,
+          progress_step TEXT, runner_pgid INTEGER, runner_birth_id TEXT,
+          runner_boot_id TEXT, coach_mutated INTEGER NOT NULL,
+          error_message TEXT, cli_metadata TEXT,
+          created_at TEXT NOT NULL,
+          started_at TEXT NOT NULL,   -- minted on admission & overwritten on /retry
+          completed_at TEXT,
+          UNIQUE(thread_id, ordinal),
+          FOREIGN KEY(thread_id) REFERENCES threads(id) ON DELETE CASCADE)
+attempt_receipts (attempt_id TEXT PRIMARY KEY, thread_id INTEGER NOT NULL,
+                  message_id INTEGER NOT NULL, status TEXT NOT NULL,
+                  coach_mutated INTEGER NOT NULL, completed_at TEXT NOT NULL)
+request_dedup (client_request_id TEXT PRIMARY KEY, method_path TEXT NOT NULL,
+               payload_hash TEXT NOT NULL, receipt_json TEXT NOT NULL,
+               created_at TEXT NOT NULL)
+```
+
+Greenfield database initialized via `DbAccessor(db_path, foreign_keys=True)` +
+`enable_wal` + `MIGRATIONS`, with all SQLite calls executed off the event loop
+via `asyncio.to_thread`. Both `threads.id` and `messages.id` use `AUTOINCREMENT`
+so deleted IDs are never reused. Neither `attempt_receipts` nor `request_dedup`
+carries a cascading FK to `threads`: `DELETE /threads/{id}` verifies existence
+and non-active status and deletes the thread inside one `BEGIN IMMEDIATE`
+transaction while retaining `request_dedup` (pruned after 24h) and
+`attempt_receipts` (pruned after 7d). `GET /threads/{id}` and
+`GET /attempts/{attempt_id}` each read inside one `read_transaction` snapshot.
+
+**Single-flight, serialized `AttemptCoordinator`, crash-surviving `pgid`, and `/stop`:**
+
+1. **App lifespan & DB path wiring (`src/server.py`):** `create_app` passes the
+   exact resolved module DB paths (`coach_db_path`, `journal_db_path`,
+   `hr_db_path` from `resolved_db_paths` / `get_module_db_path`) and a
+   `register_shutdown` hook into `assistant.create_router(db_path, ...)`
+   (defaulting to `get_module_db_path(...)` in standalone router tests; at most
+   one live router supervises a given `assistant.db` path). `server.py`'s
+   `lifespan` awaits all registered shutdown hooks on exit, calling
+   `AttemptCoordinator.shutdown()` — which uses the exact `released`-aware
+   teardown path below (closing `gate_w` and reaping `proc` with **zero** group
+   signals if `!released`, or running unreaped-`proc` `SIGTERM` → `SIGKILL` →
+   `proc.wait()` if `released`).
+2. **Pre-exec subreaper gate (`src/modules/assistant_gate.py`), race-free
+   signalling, `GroupState`, and fenced orphan settlement
+   (`settle_orphan_turn(..., terminal_status)`):**
+   - **Pipe & control-socket ownership (`gate_r`/`gate_w`, `status_r`/`status_w`,
+     `<data_dir>/assistant_gates/<attempt_id>.sock`):**
+     `run_attempt` opens two non-inheritable pipes — release pipe `(gate_r,
+     gate_w)` (`server` owns write-end `gate_w`; `assistant_gate` owns read-end
+     `gate_r`) and leader-status pipe `(status_r, status_w)` (`server` owns
+     read-end `status_r`; `assistant_gate` exclusively owns write-end `status_w`)
+     — and spawns `sys.executable -I <resolved_assistant_gate_py> <gate_r>
+     <status_w> <sock_path> <cli_bin> <cli_argv...>` via an un-cancelled
+     executor future (`inflight_spawn_future`) calling `subprocess.Popen`
+     (`start_new_session=True`, `pass_fds=(gate_r, status_w)`, `close_fds=True`
+     — `-I` runs `assistant_gate` in CPython isolated mode ignoring all
+     `PYTHON*` env vars, `cwd`, and user site-packages while carrying any
+     intended CLI `PYTHONPATH` separately in `WELLNESS_GATE_CLEAN_PYTHONPATH`,
+     and `Popen` avoids `asyncio.create_subprocess_exec` so
+     `asyncio`'s child watcher never auto-reaps `proc.pid` before `run_attempt`
+     finishes signalling!). `finally:` joins `inflight_spawn_future` before
+     closing pipe fds; if `Popen` raises, all four pipe fds close cleanly, and
+     immediately after `Popen` returns `proc`, the server detaches a raw
+     non-blocking `O_NONBLOCK` stdin descriptor (closing `proc.stdin`'s empty
+     `BufferedWriter` immediately so teardown never blocks on a buffered
+     `stdin.close()`) and **closes its parent copies of child-side `gate_r` and
+     `status_w`** so `status_r` hits EOF immediately if `assistant_gate` exits
+     early.
+   - **Gate initialization & pre-release cancellation (`released: bool = False`,
+     zero group signals before release):** `assistant_gate` (`pid == pgid`) sets
+     `prctl(PR_SET_CHILD_SUBREAPER, 1)` on Linux, ignores `SIGPIPE` (and catches
+     `BrokenPipeError` on every `status_w` write so a server crash closing
+     `status_r` never aborts `assistant_gate` while descendants remain!),
+     installs a `SIGTERM` handler that keeps `assistant_gate` alive while
+     forwarding `SIGTERM` to its children, binds
+     `<data_dir>/assistant_gates/<attempt_id>.sock` (`0600`), writes
+     `{"event": "gate_ready", "pgid": pid, "birth_id": starttime}\n` to
+     `status_w` (flushing without closing `status_w`), and blocks on
+     `os.read(gate_r, 1)` (closing `gate_r` immediately after read). While
+     `assistant_gate` is paused (`released == False`):
+     1. The server reads `gate_ready` on `status_r` (independently verifying
+        `pgid == proc.pid` and `/proc/<proc.pid>/stat` `starttime == birth_id`
+        before trusting them) and dispatches off-loop preflight via a strong
+        executor-backed future (`inflight_preflight_future =
+        loop.run_in_executor(None, preflight_fn)` with a cooperative
+        `abort_preflight: threading.Event` — **never** calling `.cancel()` on
+        `inflight_preflight_future` itself, and awaiting it in the initial race
+        only through `shield_waiter = asyncio.ensure_future(asyncio.shield(inflight_preflight_future))`
+        raced against `cancel_waiter = asyncio.create_task(state.cancel_event.wait())`,
+        cancelling **only** `shield_waiter` and `cancel_waiter` on exit!):
+        commits `(runner_pgid, runner_birth_id, runner_boot_id)` onto `messages`
+        (`BEGIN IMMEDIATE`) on **every** turn, prepares provider isolation
+        artifacts, and **when `action == "message"`** (omitted on `action ==
+        "apply"`, checking `not abort_preflight.is_set()` immediately before
+        writing) atomically writes (`os.replace` + `fsync`)
+        `<resolved_coach_db_path>.assistant_ro_guard` containing `{boot_id,
+        server_pid, server_birth_id, child_pgid: pgid, child_birth_id:
+        runner_birth_id, attempt_id}`.
+     2. Starts the `status_r` CLI-exit reader task **alongside** the `stdout`
+        and `stderr` stream reader tasks.
+     3. Under the `AttemptCoordinator` lock, publishes `(proc, pgid)` onto
+        `AttemptState` and rechecks `state.cancel_requested`:
+        - **If `True` (pre-release cancel):** leaves `released = False` and
+          enters `finally:` (which closes `gate_w` without writing `b"1"` and
+          reaps `proc.wait()` with **zero** `os.killpg` calls!).
+        - **If `False`:** writes `b"1"` to `gate_w`, sets `released = True`,
+          and closes `gate_w`.
+     Upon reading `b"1"`, `assistant_gate` spawns the CLI in the **same process
+     group** (`subprocess.Popen(..., close_fds=True)` so neither the CLI nor any
+     descendant ever inherits `status_w` or `<attempt_id>.sock`'s listener fd!).
+     When the direct CLI child exits, `assistant_gate` best-effort writes
+     `{"event": "cli_exit", "cli_returncode": rc}\n` to `status_w` (ignoring
+     `BrokenPipeError`) and closes `status_w`, and continues servicing
+     `<attempt_id>.sock` as `pid == pgid` until `waitpid(-1)` returns `ECHILD`
+     (all descendants reaped) before unlinking `<attempt_id>.sock` and exiting
+     last.
+   - **Race-free signalling & `GroupState` (`VERIFIED_GONE` vs `LIVE_OR_AMBIGUOUS`):**
+     - **Live `run_attempt` signalling when `released == True` (anchored by
+       unreaped `subprocess.Popen` `proc`):** because `proc` (`pid == pgid`) is
+       the server's own **unreaped** direct child, Linux kernel semantics
+       guarantee `pgid` **cannot be recycled** to any other process or group
+       until the server calls `proc.wait()` — even if `assistant_gate` has
+       exited into zombie (`Z`) state! Furthermore, `assistant_gate` catches
+       `SIGTERM` so `SIGTERM` never kills the gate before descendants exit
+       (forwarding `SIGTERM` and escalating `pidfd_send_signal(..., SIGKILL)`
+       across all `pgrp == pgid or ppid == pgid` descendants after `1.0s`).
+       Therefore, **iff `released == True`**, `run_attempt` sends
+       `os.killpg(pgid, SIGTERM)` and keeps `assistant_gate` alive (never
+       sending `SIGKILL` to a live subreaper!) while observing `proc`
+       non-reapingly via `/proc/<proc.pid>/stat` (`state == 'Z'`, never calling
+       `proc.poll()` which would reap `proc.pid` early!) until `assistant_gate`
+       finishes its `pidfd` `SIGTERM -> 1.0s SIGKILL` descendant drain, writes
+       the authenticated `<data_dir>/assistant_gates/<attempt_id>.drained`
+       receipt (`{pgid, birth_id, boot_id}`), and exits into zombie (`Z`) state;
+       only once `proc` is `Z` (still unreaped so `pgid` stays pinned!) does
+       `run_attempt` sweep `os.killpg(pgid, SIGKILL)`, await
+       `asyncio.to_thread(proc.wait)`, unlink `<attempt_id>.sock`
+       (`missing_ok=True`), and require **both** `GroupState == VERIFIED_GONE`
+       and verified `<attempt_id>.drained` before releasing `.assistant_ro_guard`
+       or the single-flight slot. (When `released == False` — e.g.
+       preflight failure, pre-release `/stop`, or pre-release server shutdown —
+       closing `gate_w` and awaiting `asyncio.to_thread(proc.wait)` suffices:
+       `run_attempt` unlinks `<attempt_id>.sock` (`missing_ok=True`) and makes
+       **zero** `os.killpg` calls, **including zero signal-`0` probes**!)
+     - **Post-crash orphan / ownerless termination (zero external numeric
+       `killpg`; `pidfd`-anchored member signalling so gate stays alive to reap
+       & reply):** after a server restart (`proc` is no longer our child),
+       orphan recovery **never** sends `SIGTERM`/`SIGKILL` by numeric
+       `runner_pgid`! Instead, if `<attempt_id>.sock` exists on matching
+       `boot_id`, it connects, verifies `SO_PEERCRED` (`peer_pid == runner_pgid`
+       and `/proc/<peer_pid>/stat` `starttime == runner_birth_id`), and writes
+       `"SHUTDOWN\n"`. Inside `assistant_gate` (whose own running `pid == pgid`
+       pins the group!), every per-member signal (`SIGTERM` first, then
+       `SIGKILL` after `1.0s`) uses **`pidfd`-anchored signalling** (`os.pidfd_open`
+       + post-open revalidation + `signal.pidfd_send_signal`, **never** raw
+       `os.kill(pid, sig)`!): for each candidate `member_pid != pgid` discovered
+       in `/proc/[0-9]*/stat`, the gate opens `pidfd = os.pidfd_open(member_pid,
+       0)`, re-reads `/proc/<member_pid>/stat` **after** `pidfd_open` to confirm
+       `(pgrp == pgid or ppid == pgid) and starttime >= gate_birth_id` (proving
+       `pidfd` points to an actual group/subreaper member and not a recycled
+       PID!), and calls `signal.pidfd_send_signal(pidfd, sig)` (ignoring
+       `ProcessLookupError`), repeating until `waitpid(-1)` returns `ECHILD` and
+       no non-self member with `pgrp == pgid` or `ppid == pgid` remains — **only
+       then** writing `<attempt_id>.drained`, unlinking `<attempt_id>.sock`,
+       writing `"GONE\n"` on the socket (abnormal exception cleanup never emits
+       `"GONE\n"` or `<attempt_id>.drained`!), and exiting `0`. Same-boot orphan
+       settlement (including startup recovery) requires both
+       `GroupState == VERIFIED_GONE` and verified `<attempt_id>.drained` whenever
+       `(runner_pgid, runner_birth_id)` were recorded.
+     - **Read-only `GroupState` evaluation (shared by teardown, orphan checks,
+       and `.assistant_ro_guard`):**
+       - `VERIFIED_GONE`: `runner_pgid IS NULL`, **or** `runner_boot_id !=
+         current_boot_id`, **or** `os.killpg(runner_pgid, 0)` raises `ESRCH`,
+         **or** `/proc/<runner_pgid>/stat` is readable on `current_boot_id`
+         with `starttime != runner_birth_id` (proving our entire group exited
+         and `<runner_pgid>` was reused by an unrelated group).
+       - `LIVE_OR_AMBIGUOUS` (any other state — `os.killpg(runner_pgid, 0)`
+         returns `0` or raises `EPERM` without positive reuse proof): **never
+         send external numeric `killpg`**; fail closed by keeping
+         `.assistant_ro_guard` in place, leaving the message row `running`, and
+         keeping the single-flight slot occupied until `GroupState ==
+         VERIFIED_GONE`.
+   - **Coordinator-locked orphan settlement (with in-lock attempt & live-owner
+     recheck):** once `GroupState == VERIFIED_GONE`, `settle_orphan_turn`
+     acquires the `AttemptCoordinator` lock and — **inside that single lock
+     critical section and `BEGIN IMMEDIATE` transaction** — **re-verifies**:
+     (a) `AttemptCoordinator` has no live owner for `expected_attempt_id`, and
+     (b) `messages` row `id == message_id` still carries
+     `attempt_id == expected_attempt_id` and `status IN ('pending', 'running')`
+     (if another handler already settled `expected_attempt_id` — even if
+     `/retry` subsequently reused `message_id` for a newer attempt `B` or a
+     newer attempt already owns the active slot — `settle_orphan_turn` is a
+     no-op that never touches `active_attempt`, populates
+     `settled_receipt_box[0]` from the winning
+     `attempt_receipts[expected_attempt_id]` row, removes
+     `orphan_tasks[expected_attempt_id]` iff it still points to this task, and
+     **then** calls `orphan_done_event.set()`!). When still unsettled, it
+     unlinks `<attempt_id>.sock` (`missing_ok=True`), unlinks
+     `.assistant_ro_guard` iff its `attempt_id == expected_attempt_id` (or has
+     no `LIVE_OR_AMBIGUOUS` owner), commits `terminal_status` (`'failed'` for
+     startup and overdue GET/POST reapers; `'cancelled'` for ownerless `/stop`:
+     sets `messages.status = terminal_status`, `error_message` when `'failed'`,
+     `progress_step = NULL`, `completed_at = now`, conservatively sets
+     `coach_mutated = 1` when `action == 'apply'` else `0`, inserts
+     `attempt_receipts`, updates sticky `threads.coach_mutated` and
+     `threads.updated_at = now`, and preserves `threads.open_proposal_message_id`
+     when `action == 'message'` else `NULL`), **populates
+     `settled_receipt_box[0]` with that committed receipt**, **removes
+     `orphan_tasks[expected_attempt_id]` iff it still points to this task**,
+     and **then** calls `orphan_done_event.set()`.
+3. **Serialized, cancellation-shielded admission, spawn, cleanup, and `/stop` (`AttemptCoordinator`):**
+   - **No pre-registration or request-cancellation gap:** every launch endpoint
+     (`/threads`, `/messages`, `/retry`, `/fork`) executes its coordinator-locked
+     admission through a coordinator-retained task (`admit_task`, held in a
+     strong task set and awaited by the HTTP handler via
+     `await asyncio.shield(admit_task)` so a client disconnect mid-SQLite-write
+     never cancels `admit_task`!). Inside `admit_task`, `AttemptCoordinator`'s
+     `asyncio.Lock` is held **across** the off-loop `BEGIN IMMEDIATE` DB commit
+     (`request_dedup` + `messages` insert/reset via `asyncio.to_thread`),
+     synchronous `AttemptState` registration in memory, and `spawn(run_attempt)`
+     before releasing `coordinator.lock`. `/stop` and orphan checks acquire the
+     **same** coordinator lock, so neither an observer nor a `request_dedup`
+     replay can **ever** see a committed `pending` DB row or `201` receipt
+     without its registered `AttemptState` and spawned runner!
+   - **Enforced live-turn timeout (`turn_timeout_sec`), pipe-independent
+     leader-exit observation, & single `released`-branched teardown:**
+     1. **Monotonic `asyncio.timeout(config.turn_timeout_sec)` enforcement
+        (default `360s`):** `run_attempt` wraps pre-release gate setup
+        (`gate_ready` read + preflight isolation prep, raced with
+        `state.cancel_event.wait()`) **and** the entire CLI streaming phase
+        (main `stdout.readline()` / `status_r` loop, the post-terminal-frame
+        `2s` `status_r` wait, and the post-early-exit `250ms` `stdout.readline()`
+        drain — up to latching `cli_succeeded`) inside **one**
+        `asyncio.timeout(config.turn_timeout_sec)` monotonic deadline! If
+        `TimeoutError` fires before `cli_succeeded` is latched, `run_attempt`
+        sets `abort_preflight.set()`, sets outcome to `'cancelled'` if
+        `state.cancel_requested` was already set or `'failed'` with
+        `error_message = f"Assistant turn timed out after {turn_timeout_sec}s"`
+        otherwise, and enters the **exact same `finally:` teardown** below
+        (which runs *outside* the expired `asyncio.timeout` scope: in the
+        nominal case `SIGTERM` → `SIGKILL` settles within `~1.5s`, while if
+        process reap stalls or `GroupState` remains `LIVE_OR_AMBIGUOUS`, server
+        settlement remains conditional on teardown completing (`VERIFIED_GONE`)
+        and Android's `turnTimeoutSec + 15s` stalled-poll ceiling is the point
+        at which `RECHECK` + `STOP` become available!). Likewise, our read-only
+        overdue check on `GET /active`, `GET /threads/{id}`, and new admissions
+        triggers `settle_orphan_turn(..., terminal_status='failed')` only when
+        `AttemptCoordinator` has **no** live `run_attempt` owner and
+        `started_at` exceeds `turn_timeout_sec + 15s` with `GroupState ==
+        VERIFIED_GONE`.
+     2. Once `released == True` (`cli_succeeded: bool = False`), `state.cancel_event.wait()`
+        is raced against **every** streaming wait — the main `stdout.readline()`
+        / `status_r` loop, the post-terminal-frame `2s` `status_r` wait, **and**
+        the post-early-exit `250ms` `stdout.readline()` drain! `cli_succeeded =
+        True` is latched at the single instant when **both** a valid successful
+        terminal NDJSON result frame **and** `cli_returncode == 0` from
+        `status_r` have been observed while `not state.cancel_event.is_set()`.
+        If `state.cancel_event` fires at any point *before* `cli_succeeded` is
+        latched (including during preflight, the `2s` `status_r` wait, or the
+        `250ms` `stdout` drain!), `run_attempt` sets `abort_preflight.set()` and
+        immediately aborts the wait into `finally:` (marking the turn `cancelled`
+        and skipping `agy` sync-back); once `cli_succeeded == True` is latched, a
+        subsequent `cancel_event` leaves outcome and post-success sync-back
+        intact.
+     3. In `finally:` (all blocking OS/filesystem/SQLite operations — including
+        `proc.wait()`, `/proc` scans, `agy` `*.md` sync-back, and `coach.db` /
+        `assistant.db` queries — run **off the event loop via
+        `asyncio.to_thread`** so `/stop`'s `3.5s` deadline always fires
+        promptly):
+        - **First (join any in-flight preflight worker via un-cancelled
+          `inflight_preflight_future` before touching `gate_w`,
+          `.assistant_ro_guard`, or the slot):** sets `abort_preflight.set()` and
+          — if `inflight_preflight_future` was started — awaits
+          `asyncio.shield(inflight_preflight_future)` (catching and recording any
+          worker exception; because `inflight_preflight_future` itself is
+          **never** cancelled in the initial timeout/stop race, this await is
+          guaranteed to block non-blockingly until the `ThreadPoolExecutor`
+          worker function returns!) while `released == False` and `AttemptState`
+          still holds the single-flight slot! Thus even a worker paused *after*
+          its `abort_preflight` check finishes completely before `finally:`
+          unlinks `.assistant_ro_guard` or releases the slot to a subsequent
+          turn!
+        - **If `released == False`:** closes `gate_w` (if open), awaits
+          `asyncio.to_thread(proc.wait)` (if `proc` was spawned), and unlinks
+          `<attempt_id>.sock` (`missing_ok=True`) — **making zero `os.killpg`
+          calls, including zero signal-`0` `GroupState` probes** (closing the
+          unreleased gate and reaping `proc` suffices completely!).
+        - **If `released == True`:** runs the unreaped-`proc`-anchored
+          `SIGTERM` → `SIGKILL` → `await asyncio.to_thread(proc.wait)` sequence
+          above and polls until `GroupState == VERIFIED_GONE` (failing closed
+          and retaining `.assistant_ro_guard` + the single-flight slot while
+          `GroupState != VERIFIED_GONE`!).
+     4. **Next**, cancels/awaits `stdout`, `stderr`, `stdin`, and `status_r`
+        tasks under a bounded `1s` timeout (closing `status_r` and pipe
+        transports).
+     5. **Next**, on `agy` `action == "apply"` **iff `cli_succeeded == True`**,
+        runs the directory-fd-confined two-phase `*.md` sync-back via
+        `asyncio.to_thread` below (any sync-back conflict or `OSError` flips
+        attempt outcome to `status = 'failed'` with `error_message` before the
+        next step, **without** skipping digest sampling or receipt settlement!).
+     6. **Next**, samples the post-turn `coach.db` SHA-256 plan digest via
+        `asyncio.to_thread` (so even if `agy` markdown sync-back or CLI
+        execution timed out, failed, or cancelled *after* mutating `coach.db`,
+        `coach_mutated = true` is still recorded accurately!).
+     7. **Finally**, runs a supervised, fenced finalization loop that acquires
+        the `AttemptCoordinator` lock and — **inside one lock critical section**
+        — unlinks `<resolved_coach_db_path>.assistant_ro_guard` iff owned by
+        this attempt (propagating any `OSError` rather than swallowing unlink
+        failures!), commits the single atomic `BEGIN IMMEDIATE` settlement
+        (`messages`, `attempt_receipts`, `threads` via `asyncio.to_thread`),
+        unlinks `<attempt_id>.drained`, **populates `state.settled_receipt_box[0]`
+        with that committed receipt**, clears the active slot, and **then**
+        calls `state.done_event.set()` (releasing `coordinator.lock` across
+        retry backoffs on transient `OSError` / `sqlite3.OperationalError` while
+        retaining `active_attempt` and the computed terminal outcome so
+        completed turn results and `coach_mutated` are never discarded).
+     - **Strict `3.5s` `/stop` budget, lock release before waiting, & zero
+       post-deadline I/O:** `/stop` runs its entire body inside **one**
+       `asyncio.timeout(3.5)` monotonic budget:
+       1. *Pre-lock WAL `read_transaction` fast path (non-blocking on
+          `coordinator.lock` / `BEGIN IMMEDIATE` writers):* checks
+          `attempt_receipts` first (`200` if found with `receipt.thread_id ==
+          id`; `409 attempt_mismatch` if `receipt.thread_id != id`), then checks
+          `threads`/`messages` (`404 thread_not_found` if thread `id` is absent;
+          `409 attempt_mismatch` if latest assistant `attempt_id !=
+          req.attempt_id`; `200` if already terminal).
+       2. *Brief coordinator lock section (revalidation + wakeup, **released
+          before awaiting**!):* acquires `async with coordinator.lock:`,
+          re-checks `attempt_receipts` / DB state in case settlement completed
+          since Step 1 (`200` if now settled for `id`; `409 attempt_mismatch` if
+          another attempt replaced it), and then:
+          - **If live `AttemptState` owns `req.attempt_id`:** sets
+            `state.cancel_requested = True` **and `state.cancel_event.set()`**
+            (waking a released runner immediately into `finally:`!), captures
+            `(state.done_event, state.settled_receipt_box)`, and **exits
+            `async with coordinator.lock:`** so `run_attempt`'s `finally:` can
+            acquire `coordinator.lock` to commit settlement and set `done_event`!
+          - **If ownerless orphan owns `req.attempt_id`:** registers or reuses a
+            per-attempt single-flight shielded task (`orphan_tasks[req.attempt_id]
+            = asyncio.shield(...)`) running the `<attempt_id>.sock` shutdown +
+            lock-owning `settle_orphan_turn(..., terminal_status='cancelled')`,
+            captures its `(orphan_done_event, settled_receipt_box)`, and **exits
+            `async with coordinator.lock:`** before awaiting!
+       3. *Wait outside lock (still inside the same `3.5s` budget):* awaits
+          `done_event.wait()` (or `orphan_done_event.wait()`); if it resolves
+          with a committed receipt (`settled_receipt_box` non-null), returns
+          `200` directly from memory (`409 stop_in_progress` if an orphan check
+          observed `GroupState != VERIFIED_GONE` without settling).
+       4. *Timeout at `3.5s`:* if `TimeoutError` fires anywhere in Steps 1–3
+          (any started shielded orphan settlement continues to commit in the
+          background!), `/stop` **immediately returns `409 stop_in_progress`
+          with zero post-deadline DB lookups**.
+
+**Mechanical read-only boundary & single vetted MCP registry (`action == "message"` vs `"apply"`):**
+
+Every non-`Apply` execution (Turn 1 and resumed Turn 2+ alike, including any
+delegated subagents, skills, hooks, or MCP startup/tool calls) enforces
+read-only access to both `coach.db` and `llm_dir` (verified in synthetic fresh +
+resumed integration tests across all three providers, including delegated calls,
+ambient-discovery mutation between validation and launch, and startup
+side-effect blocking):
+1. **Single vetted MCP registry (`VETTED_MCP_SERVERS`):**
+   - Built deterministically from the three in-repo wellness stdio MCP servers
+     (`coach-localdb`, `journal-localdb`, `hr-localdb` using
+     `os.path.abspath(sys.executable)` — preserving virtualenv `bin/python`
+     symlinks so `pyvenv.cfg` and `fastmcp` stay active — `-m <pkg>`,
+     `cwd = <wellness_root>/mcp_servers`,
+     and resolved `COACH_DB_PATH` / `JOURNAL_DB_PATH` / `HR_DB_PATH`) merged
+     with operator-vetted stdio entries in `assistant.json`'s
+     `external_mcp_servers` map (e.g. `garmy-localdb`, whose idempotent Garmin
+     sync pull into Garmin's external DB is explicitly permitted during
+     `workout_feedback` and never touches `coach.db`, `journal.db`, `hr.db`, or
+     `llm_dir`; `journal-localdb` and `hr-localdb` open SQLite with `?mode=ro`).
+   - `coach-localdb` (`mcp_servers/coach_mcp`): mechanically blocked from
+     opening any read-write SQLite connection on `action == "message"` via
+     `<resolved_coach_db_path>.assistant_ro_guard`.
+     `DatabaseManager.get_connection(read_only=False)` fails closed whenever the
+     guard file exists and is unreadable/malformed (requiring canonical
+     lowercase hyphenated UUID `boot_id` with `.fullmatch()`, positive decimal
+     `server_birth_id` / `child_birth_id` without leading zeros or trailing
+     newlines, and `1 <= pid <= 2^31 - 1`), `server_pid` matches
+     `server_birth_id` on `boot_id`, `child_pgid`'s `GroupState !=
+     VERIFIED_GONE` on `boot_id`, or `gate_sock_path` is recorded on `boot_id`
+     without a verified `<attempt_id>.drained` receipt (kept on disk until
+     after the terminal SQLite receipt commits!).
+   - **Every provider's MCP launch configuration and MCP tool allowlist are
+     generated programmatically by Assistant from `VETTED_MCP_SERVERS`, with
+     ambient user/workspace MCP & hook discovery excluded.**
+2. **Effective capability & isolation enforcement per CLI provider (fresh & resumed turns):**
+   - **`agy` (isolated `HOME = <data_dir>/agy_home` + isolated `cwd = <data_dir>/agy_workspace`, empirically verified):**
+     - *Assistant-controlled discovery environment (zero ambient discovery):*
+       before releasing `gate_w`, Assistant prepares two `0700` server-owned
+       directories so concurrent mutations or symlinks in `~/.gemini/` or
+       `llm_dir` cannot alter what `agy` discovers or starts:
+       1. `<data_dir>/agy_home`: writes `<agy_home>/.gemini/config/mcp_config.json`
+          atomically from `VETTED_MCP_SERVERS`, writes empty
+          `<agy_home>/.gemini/config/hooks.json` (`{}`), ensures an empty
+          `<agy_home>/.gemini/config/plugins/` directory, writes empty
+          `<agy_home>/.gemini/antigravity-cli/settings.json` (`{}`), copies
+          `antigravity-oauth-token` and `installation_id` (`0600`, `O_NOFOLLOW`
+          — failing preflight before `gate_w` release if missing, unreadable,
+          or a symlink!), links read-only `builtin`, and keeps Assistant's own
+          `conversations/` and `brain/` inside `<agy_home>/.gemini/antigravity-cli/`.
+       2. `<data_dir>/agy_workspace`: contains an empty `.git/` ceiling
+          directory (stopping `agy`'s upward customization walk at
+          `<data_dir>/agy_workspace`!) and a symlink-free (`O_NOFOLLOW`)
+          regular-file mirror of allowed text/skill files from `llm_dir`
+          (`*.md`, `plans/**/*.md`, `skills/**/*`, `.agents/rules/*.md`,
+          `.agents/skills/**/*` — **never** copying `hooks.json`,
+          `mcp_config.json`, `plugins.json`, `plugin.json`, `.mcp.json`, or
+          symlinks!). Preflight verifies before releasing `gate_w` that
+          `<agy_home>/.gemini/config/mcp_config.json` matches
+          `VETTED_MCP_SERVERS`, `<agy_home>/.gemini/config/hooks.json` is the
+          exact generated `{}` file, `<agy_home>/.gemini/config/plugins/` is
+          empty, `<agy_home>/.gemini/antigravity-cli/settings.json` is `{}`, and
+          `<data_dir>/agy_workspace` contains **zero** hook/MCP/plugin config
+          files (`hooks.json`, `mcp_config.json`, `plugins.json`, `plugin.json`,
+          `.mcp.json`) or symlinks.
+     - *`action == "message"`:* runs with `HOME=<data_dir>/agy_home` and
+       `cwd=<data_dir>/agy_workspace`, passing `--settings <inline JSON>` with
+       `"agentMode": ""` (`default` mode — avoiding `/plan` artifact writes),
+       `"toolPermission": "request-review"`, `"allowNonWorkspaceAccess": false`,
+       `"statusLine": {"enabled": false}`, `"title": {"enabled": false}`,
+       `"permissions": {"deny": ["write_file(*)", "command(*)",
+       "unsandboxed(*)", "execute_url(*)", "read_url(*)"], "allow":
+       ["read_file(*)", *[f"mcp({k}/*)" for k in VETTED_MCP_SERVERS]]}` (never
+       `--dangerously-skip-permissions`). Enforced across both the root agent
+       and delegated subagents, and `<data_dir>/agy_workspace` is **never**
+       synced back to `llm_dir` on `message` turns!
+     - *`action == "apply"`:* runs in the same `HOME=<data_dir>/agy_home` and
+       refreshed `cwd=<data_dir>/agy_workspace` (recording baseline SHA-256
+       digests of mirrored `*.md` files at turn start), passing
+       `--mode=accept-edits` (`"agentMode": "accept-edits"`, which works even
+       when `kernel.apparmor_restrict_unprivileged_userns = 1`) and
+       `--settings <inline JSON>` with `"permissions": {"deny": ["command(*)",
+       "unsandboxed(*)", "execute_url(*)", "read_url(*)"], "allow":
+       ["read_file(*)", "write_file(*)", *[f"mcp({k}/*)" for k in
+       VETTED_MCP_SERVERS]]}`. After `GroupState == VERIFIED_GONE` **and `cli_succeeded == True`**
+       (`status == "SUCCESS"`, `cli_returncode == 0`, and `not
+       state.cancel_event.is_set()` at latch time), a directory-fd-confined two-phase
+       sync-back publishes `*.md` plan changes (confined to top-level `*.md` and
+       `plans/**/*.md`, excluding dotfiles and customization dirs) to the
+       turn-start `turn_llm_dir` (verifying `(st_dev, st_ino)` matches the
+       preflight-mirrored directory inode so a mid-turn workspace swap is
+       rejected, preserving existing file modes on edits, using `0600` on newly
+       created files, and unlinking unpublished temp files on any failure)
+       across edits, creations, and deletions. **All** path lookups in both
+       Phase 1 and Phase 2 walk **every** ancestor component from the opened
+       root directory fd (`agy_workspace` and `llm_dir`) via
+       `os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)`
+       and operate on leaves via `dir_fd=parent_fd` + `O_NOFOLLOW` (closing all
+       opened dir fds in `finally:`, treating any `ELOOP` or `ENOTDIR` on any
+       ancestor under either root as an immediate Phase-1 conflict across **all
+       three** operations!). **Phase 1 (all-before-any check)** validates every
+       changed path up front before writing or unlinking anything:
+       - *Modified existing path (`rel_path in baseline` and workspace SHA
+         differs):* ancestor walk under both roots succeeds with `O_DIRECTORY |
+         O_NOFOLLOW`, leaf in `agy_workspace` is a regular `O_NOFOLLOW` file,
+         and leaf in `llm_dir` (`open(..., O_RDONLY | O_NOFOLLOW,
+         dir_fd=dst_parent_fd)`) is a regular file whose SHA-256 equals
+         `baseline[rel_path]`.
+       - *Newly created path (`rel_path not in baseline`):* ancestor walk under
+         `agy_workspace` succeeds with `O_DIRECTORY | O_NOFOLLOW` and its leaf
+         is a regular `O_NOFOLLOW` file; under `llm_dir`, walking ancestors
+         with `O_DIRECTORY | O_NOFOLLOW` treats `ELOOP`/`ENOTDIR` as a
+         conflict, treats `FileNotFoundError` on an intermediate missing
+         directory as **confirmed destination absence** (no leaf `stat` needed
+         until Phase 2 `mkdir`s it!), and when all parent dirs exist
+         (`dst_parent_fd` opened) requires `os.stat(leaf, dir_fd=dst_parent_fd,
+         follow_symlinks=False)` to raise `FileNotFoundError` (conflict if any
+         file, directory, or symlink exists).
+       - *Deleted mirrored path (`rel_path in baseline`):* **first** verifies
+         workspace-side absence via the `O_DIRECTORY | O_NOFOLLOW` walk under
+         `agy_workspace` (`FileNotFoundError` on an intermediate dir or leaf
+         confirms deletion; `ELOOP`/`ENOTDIR` is a Phase-1 conflict!), **then**
+         walks `llm_dir` with `O_DIRECTORY | O_NOFOLLOW` (`ELOOP`/`ENOTDIR` is
+         a conflict; `FileNotFoundError` on an intermediate dir or leaf is a
+         clean no-op; an existing regular `O_NOFOLLOW` leaf at `dst_parent_fd`
+         must match `baseline[rel_path]`, else conflict!).
+       (Serialized across Assistant turns by single-flight; external out-of-band
+       editors saving during the sub-millisecond Phase-2 `os.replace`/unlink
+       window are best-effort, matching `claude`/`codex` direct `Edit`/`Write`
+       in `llm_dir`, while any Phase-1 conflict aborts **before** any file in
+       `llm_dir` is written or deleted.) **Phase 2** creates missing child
+       directories via `os.mkdir(..., dir_fd=cur_fd)` + `O_DIRECTORY |
+       O_NOFOLLOW` open, writes staged temp files in `dst_parent_fd` +
+       `os.replace(tmp, leaf, src_dir_fd=dst_parent_fd, dst_dir_fd=dst_parent_fd)`,
+       and unlinks verified deleted leaves via `os.unlink(leaf,
+       dir_fd=dst_parent_fd)`. Any Phase-1 conflict or Phase-2 `OSError` marks
+       the attempt `failed` (`error_message` naming the path, leaving any
+       already-applied Phase-2 changes in place for `Retry`'s state-inspection
+       guard) while **still** running the post-turn `coach.db` SHA-256 digest
+       and normal atomic receipt/thread settlement so `coach_mutated = true` is
+       preserved whenever Coach writes already succeeded.
+   - **`claude`:**
+     - Writes an Assistant-owned `<data_dir>/assistant_mcp_config.json`
+       generated strictly from `VETTED_MCP_SERVERS`, and passes
+       `--strict-mcp-config --mcp-config <data_dir>/assistant_mcp_config.json` +
+       `--settings '{"disableAllHooks":true,"allowManagedHooksOnly":false}'` on
+       **every** turn (excluding all user/project/plugin MCP configs and hooks).
+     - *`action == "message"`:* passes `--permission-mode dontAsk --tools
+       "Read,Glob,Grep,Skill" --allowedTools` with
+       `"Read,Glob,Grep,Skill," + ",".join(f"mcp__{k}__*" for k in VETTED_MCP_SERVERS)`
+       (never `--dangerously-skip-permissions`). Empirically verified: built-in
+       `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `Bash`, `Agent` (subagents),
+       and web tools are completely absent from the session's tool table, and
+       `dontAsk` confines reads to `llm_dir`.
+     - *`action == "apply"`:* passes `--permission-mode acceptEdits --tools
+       "Read,Glob,Grep,Skill,Edit,Write" --allowedTools` with
+       `"Read,Glob,Grep,Skill,Edit,Write," + ",".join(f"mcp__{k}__*" for k in VETTED_MCP_SERVERS)`
+       (empirically verified to promote cleanly across `--resume <sid>`,
+       confining file writes to `llm_dir` + `coach-localdb`).
+   - **`codex`:**
+     - Passes `--ignore-user-config --ignore-rules -c 'web_search="disabled"'`
+       plus explicit `-c 'mcp_servers=<vetted_toml>'` generated strictly from
+       `VETTED_MCP_SERVERS` on **every** turn (loading `$CODEX_HOME` auth while
+       ignoring user `config.toml` hooks, rules, and non-vetted MCPs).
+     - *`action == "message"`:* passes `-c 'sandbox_mode="read-only"' -c
+       'approval_policy="never"'` on **both** `codex exec` (Turn 1) and
+       `codex exec resume` (Turn 2+), enforcing an OS kernel/bubblewrap
+       read-only filesystem across commands, file tools, and any delegated
+       agents while keeping `~/.codex` session state writable.
+     - *`action == "apply"`:* passes `-c 'sandbox_mode="workspace-write"' -c
+       'approval_policy="never"'` on **both** `codex exec` and
+       `codex exec resume` (with `cwd=llm_dir`, confining filesystem writes to
+       `llm_dir` while stdio `coach-localdb` writes to `coach.db`).
+
+**Coach plan-mutation detection (`coach_mutated`) — exact SHA-256 plan digest:**
+
+Assistant computes a read-only (`mode=ro` on `resolved_coach_db_path`) SHA-256
+digest over all ordered rows and columns of the five plan/tombstone tables inside
+one `read_transaction` before CLI launch and again in `run_attempt`'s `finally:`
+(after `GroupState == VERIFIED_GONE` confirms the CLI group has exited):
+- `workout_sessions` (`ORDER BY id`)
+- `session_blocks` (`ORDER BY id`)
+- `planned_exercises` (`ORDER BY id`)
+- `checklist_items` (`ORDER BY id`)
+- `deleted_plans` (`ORDER BY date`)
+
+With ~30–90 scheduled sessions (~500 rows total), the snapshot takes `< 1 ms`
+and detects **every** column edit, exercise/checklist text tweak, block reorder,
+plan creation, or deletion — even if wall clocks stepped backwards — while
+completely ignoring `workout_session_logs`, `exercise_logs`, and
+`deleted_exercise_logs`. `absent -> absent` is unchanged; `absent -> present`
+with any plan rows is mutated; a post-turn read error (or orphan settlement of an
+`apply` turn) biases conservatively to `coach_mutated = true`.
+
+**Normal-usage pre-turn sync barrier (Android client obligation):**
+
+Before `AssistantStore` posts any new launch request (skipped on exact
+`PendingReplaySubmission` retries), `PreTurnSyncBarrier` (`<= 8s`, best-effort)
+runs **three independent parallel branches** so a slow BLE stop never delays
+Coach or Journal uploads: (1) Coach `SyncScheduler.awaitFlushIfNeeded()`,
+(2) Journal `SyncScheduler.awaitFlushIfNeeded()`, and (3) HR
+`HrCaptureController.awaitPendingStop()` → `HrCaptureStore.awaitQuiescence()` →
+`hrScheduler.awaitFlushIfNeeded()` → `hrSyncStore.awaitQuiescence()`
+(`android/specs/assistant.md`). If any local source remains dirty, left open, or
+timed out after the barrier, the client passes a compact `sync_note` string
+(`<= 1,000` chars).
 
 ### Trends: Read-Only Cross-Module Aggregates
 
@@ -1444,6 +2152,97 @@ QUERIES = [
 ```
 
 Custom queries appear in the Analysis UI alongside built-in queries. The server must be restarted after adding or modifying queries.
+
+### Assistant Pipeline & CLI Adapters
+
+Assistant executes each conversational turn against the coaching source
+workspace `llm_dir` (resolved in order: `ASSISTANT_LLM_DIR` env var >
+`ANALYSIS_LLM_DIR` env var > `.llm-dir` file in project root > parent directory
+of `wellness/`), using the per-provider subprocess working directory in the
+table below (`<data_dir>/agy_workspace` for `agy`; `llm_dir` for `claude` and
+`codex`) behind a pluggable three-CLI adapter (`src/modules/assistant_cli.py`):
+
+| Provider | Binary resolution | `action == "message"` invocation (via `assistant_gate.py`) | `action == "apply"` invocation (via `assistant_gate.py`) | Prompt transport |
+|---|---|---|---|---|
+| `agy` *(default)* | `ASSISTANT_AGY_BIN` > `PATH` > `~/.local/bin/agy` (`HOME=<data_dir>/agy_home`, `cwd=<data_dir>/agy_workspace`) | `agy [--conversation=SID] --output-format=stream-json --settings=<ro_settings_json> [--model=M] --print=<prompt>` (no `--dangerously-skip-permissions`; isolated `agy_home` + `.git`-ceilinged `agy_workspace` generated from `VETTED_MCP_SERVERS`, excluding ambient discovery) | `agy [--conversation=SID] --mode=accept-edits --output-format=stream-json --settings=<apply_settings_json> [--model=M] --print=<prompt>` (same isolated `agy_home` + `agy_workspace`; syncs changed `*.md` plan files back to `llm_dir` iff `cli_succeeded == True`) | `argv` (`--print=<prompt>`, `stdin=DEVNULL`; total composed `--print=...` UTF-8 bytes validated `<= 96 KiB` after `request_dedup` check) |
+| `claude` | `ASSISTANT_CLAUDE_BIN` > `PATH` > `~/.local/bin/claude` (`CLAUDECODE=""`) | `claude -p [--resume SID] --verbose --output-format stream-json --strict-mcp-config --mcp-config <data_dir>/assistant_mcp_config.json --settings '{"disableAllHooks":true,"allowManagedHooksOnly":false}' --permission-mode dontAsk --tools "Read,Glob,Grep,Skill" --allowedTools "Read,Glob,Grep,Skill,<vetted_mcp_tools>" [--model M]` | `claude -p [--resume SID] --verbose --output-format stream-json --strict-mcp-config --mcp-config <data_dir>/assistant_mcp_config.json --settings '{"disableAllHooks":true,"allowManagedHooksOnly":false}' --permission-mode acceptEdits --tools "Read,Glob,Grep,Skill,Edit,Write" --allowedTools "Read,Glob,Grep,Skill,Edit,Write,<vetted_mcp_tools>" [--model M]` | `stdin` (UTF-8 bytes + EOF; `cwd=llm_dir`) |
+| `codex` | `ASSISTANT_CODEX_BIN` > `PATH` > `~/.local/bin/codex` | Turn 1: `codex exec --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="read-only"' -c 'approval_policy="never"' -C <llm_dir> [-m M] -`; Turn 2+: `codex exec resume --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="read-only"' -c 'approval_policy="never"' [-m M] <sid> -` | Turn 1: `codex exec --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="workspace-write"' -c 'approval_policy="never"' -C <llm_dir> [-m M] -`; Turn 2+: `codex exec resume --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="workspace-write"' -c 'approval_policy="never"' [-m M] <sid> -` | `stdin` (UTF-8 bytes + EOF; `cwd=llm_dir`) |
+
+**Stream & subprocess mechanics (verified against installed CLIs):**
+- `subprocess.Popen([sys.executable, "-I", str(GATE_SCRIPT_PATH), ...], start_new_session=True, pass_fds=(gate_r, status_w), close_fds=True)` (with `-I` running `assistant_gate` in isolated mode ignoring `PYTHON*`, `cwd`, and user site-packages while forwarding any CLI `PYTHONPATH` via `WELLNESS_GATE_CLEAN_PYTHONPATH`, child-side `gate_r` and `status_w` closed immediately in the parent after `Popen`, raw `O_NONBLOCK` `stdin` detached immediately while `BufferedWriter` is empty, and all four fds closed after joining `inflight_spawn_future` on failure; `stdout`/`stderr` pipes wrapped in `asyncio` `StreamReader`s with `limit=4 * 1024 * 1024`) pauses `assistant_gate` before CLI launch until `(runner_pgid, runner_birth_id, runner_boot_id)` is independently verified against `proc.pid` and durable on **every** turn (plus `.assistant_ro_guard` when `action == "message"`), and keeps `proc` unreaped by `asyncio` child watchers until `run_attempt` completes group signalling. Any `(ValueError, asyncio.LimitOverrunError, UnicodeDecodeError)` raised while reading NDJSON frames is caught inside `run_attempt`, terminates the process group, and settles the attempt as `failed` (`"CLI emitted an oversized or invalid stream frame"`). Blank lines and unrecognized event types are ignored; malformed JSON lines are logged (truncated) and skipped unless no valid terminal result event arrives.
+- **Enforced `turn_timeout_sec`, joined preflight workers, pipe-independent leader-exit observation (`status_r` / `status_w`), & `cli_succeeded` latch:** workspace path resolution, pre-release gate setup (`inflight_preflight_future = loop.run_in_executor(None, preflight_fn)` raced only via `asyncio.shield` proxy so `inflight_preflight_future` itself is never cancelled), and the entire CLI streaming phase run inside `asyncio.timeout(config.turn_timeout_sec)` (default `360s`; `TimeoutError` before `cli_succeeded` sets `abort_preflight.set()` and settles as `'failed'` — or `'cancelled'` if `state.cancel_requested` — through the normal `finally:` teardown outside the expired timeout scope, which awaits `asyncio.shield(inflight_preflight_future)` until the worker thread returns before unlinking `.assistant_ro_guard` or releasing the slot). Parent owns `status_r`; `assistant_gate` exclusively owns `status_w` (`close_fds=True` on CLI child launch so neither the CLI nor descendants inherit `status_w`) and writes `{"event": "cli_exit", "cli_returncode": rc}` + closes `status_w` immediately when the direct CLI child exits. `status_r` starts reading alongside the `stdout` parser before `gate_w` release, and **`state.cancel_event.wait()` is raced against preflight and all three streaming waits** (the main `stdout.readline()`/`status_r` loop, the post-terminal-frame `2s` `status_r` wait, and the post-early-exit `250ms` `stdout.readline()` drain): `cli_succeeded = True` is latched **only** when **both** a valid successful terminal result event **and** `cli_returncode == 0` have arrived while `not state.cancel_event.is_set()`, after which `run_attempt` drives subreaper `assistant_gate` (`SIGTERM`, keeping `assistant_gate` alive through its `pidfd` `SIGKILL` drain and `<attempt_id>.drained` publication) → zombie `SIGKILL` sweep → `await asyncio.to_thread(proc.wait)` → `VERIFIED_GONE` + `<attempt_id>.drained` verification before bounded `1s` pipe/stderr joins, `agy` sync-back, and supervised receipt finalization.
+- For `stdin`-fed providers (`claude`, `codex`), non-blocking raw-FD `stdin` writing (`loop.add_writer` + raw `os.close(fd)`) and a chunked `stderr` reader (retaining a rolling `16 KiB` tail buffer so unbounded `stderr` never exhausts memory) run as concurrent tasks alongside the `stdout.readline()` loop, catching `(BrokenPipeError, ConnectionResetError, OSError)` on `stdin`.
+- **Normalized NDJSON events per provider:**
+  - `agy`: `event == "init"` → `conversation_id`; `event == "step_update"` (`step_type == "tool"`, `state == "ACTIVE"`) → `progress_step` from `tool_name` / `tool_info.parameters`; `event == "result"` → requires `result.status == "SUCCESS"` (else raises `RuntimeError(result.error)`), yields `result.response` and `usage` / `duration_seconds` / `num_turns`.
+  - `claude`: `session_id` from `type == "system"` (`subtype == "init"`); `progress_step` from `type == "assistant"` `tool_use` content blocks; `type == "result"` → requires `not is_error` (else raises `RuntimeError`), yields `result` and metadata (`duration_ms`, `duration_api_ms`, `num_turns`, `total_cost_usd`, `mcp_servers`).
+  - `codex`: `thread_id` from `type == "thread.started"`; `progress_step` from `type == "item.started"` (`mcp_tool_call` / `command_execution`); tracks `item.text` across `type == "item.completed"` (`item.type == "agent_message"`) — taking the final `agent_message` emitted prior to `type == "turn.completed"` (`type in ("turn.failed", "error")` or zero `agent_message` items raises `RuntimeError`).
+
+**Prompt contracts, proposals, retries, and forks:**
+
+1. **Turn-1 `<assistant_contract>` & per-turn clock header:**
+   - **Device-local clock on every turn:** Turn 1 embeds `today` (`YYYY-MM-DD`, weekday) and current local time in `<assistant_contract>` from `request.state.client_zone` (`ClientClockMiddleware` via Android's `X-Client-Zone` / `X-Client-Offset-Min`, falling back to server local zone); resumed `action == "message"` turns prepend `<turn_context>Current local time: …</turn_context>` while `action == "apply"` preserves the resolved dates of the open proposal. Instructs the model to pass explicit `YYYY-MM-DD` date bounds to MCP tools (`get_workout_plan`, `get_workout_logs`) rather than relying on server-date defaults. If the client supplied `sync_note`, it is appended to `<turn_context>`.
+   - **Uniform propose-before-write & proposal retention:** forbids calling Coach MCP write tools or modifying files in `llm_dir` during `action == "message"` turns (enforced mechanically above). Requires inspecting relevant plans, logs, and `llm_dir` plan/context files (`plans/*.md`) first, stating the exact proposed changes, and ending any response that has concrete writes awaiting confirmation with a blank line followed by unindented `[proposal]` at column 0 on its own final line — **including** when answering a follow-up question or revising options while a proposal remains unapplied, so `open_proposal_message_id` advances to the latest response.
+   - **Coaching safety rules:** (a) whole-plan `set_workout_plan` / `ingest_training_program` / `delete_workout_plan` refuse any date with a `workout_session_logs` row, while `move_workout_plan` refuses only **plan-linked** logs (off-plan `extra_zone2` logs do not block moves); (b) on dates with logged sets, **never** rename (`update_exercise(name=...)`), `remove_exercise`, or `remove_block` an exercise that already has logged sets (`remove_exercise`/`remove_block` intentionally remain unguarded in `coach_mcp` per §Editing plans in place above, so preserving logged exercises is an Assistant policy: cap `target_sets` on the partially-completed exercise to completed sets and `add_exercise` a distinct key for remaining sets); (c) workout moves are strictly **single-workout moves** (no multi-day cascades): verify that `from_date` has an unworked scheduled plan (no plan-linked logs) and that `to_date` is free (no scheduled workout plan), proposing a single `move_workout_plan(from_date, to_date)` call (if `to_date` already has a workout plan, report the conflict and ask how to proceed rather than cascading subsequent days; pass `swap=true` only when the user explicitly asks to swap two days); (d) on `Apply`, keep `coach.db` and `llm_dir` markdown plan files (`plans/*.md`) consistent.
+   - **Status marker contract:** same `[ok]` / `[watch]` / `[act]` vocabulary as Analysis.
+2. **CommonMark AST `[proposal]` detection & stripping (`markdown-it-py`):** on `completed` turns, the server normalizes `\r\n` / `\r` → `\n`, finds the final non-blank line index `last_idx`, and parses the document with `MarkdownIt("commonmark").parse(norm)` (`markdown-it-py`, pinned at `4.2.0` in `constraints.txt` and added as a direct dependency in `requirements.txt` alongside `assistant`). The trailing `[proposal]` token is accepted and stripped (along with one preceding blank separator line) **iff**:
+   1. `lines[last_idx].rstrip(" \t").lower() == "[proposal]"` (unindented column 0),
+   2. `last_idx == 0 or lines[last_idx - 1].strip() == ""` (preceded by start-of-document or a blank line), and
+   3. The parsed CommonMark token stream contains a **top-level (`level == 0`) `paragraph_open` token whose source line `.map` is `[last_idx, last_idx + 1]`** (and is the final block in the document) — guaranteeing full CommonMark §4/§5 compliance across fenced code blocks, Types 1–7 HTML blocks (including `# Heading\n<x>\n\`\`\`\n\n[proposal]` and `<div>\n\`\`\`\n\n[proposal]`), nested lists, and blockquotes!
+   When accepted, `threads.open_proposal_message_id` is set to this assistant `message.id` (`NULL` otherwise). Unit tests cover both positive (`Simple\n\n[proposal]`, `<div>\n\`\`\`\n\n[proposal]`, `# Heading\n<x>\n\`\`\`\n\n[proposal]`, backtick info-string with `` ` ``, tab-suffixed fence closer) and negative (`<!--\n\n[proposal]`, `<script>\n\n[proposal]`, unclosed fence, indented list item `- item\n\n  [proposal]`, blockquote `> quote\n[proposal]`) fixtures.
+3. **`Apply` turn (`action == "apply"`):** requires `proposal_message_id == threads.open_proposal_message_id` (`409 stale_proposal` on mismatch), snapshots the full resolved proposal markdown + its turn's date context into `messages.proposal_snapshot_text` (and records `consumed_proposal_id = proposal_message_id`), and clears `open_proposal_message_id = NULL` on admission. Empty `message` sends `"Confirmed: apply the proposed changes to the Coach workout plan and any relevant plan markdown files now, then summarize what was updated."` (`display_text = "Apply proposed changes"`); non-empty `message` appends `"Apply with these adjustments:\n<message>"` (`display_text = "Apply: <message>"`).
+4. **Attempt-bound `Retry` (`POST /threads/{id}/retry`):** requires `expected_attempt_id` matching the thread's latest assistant message's `attempt_id` (`409 attempt_mismatch` if another client already retried or advanced the thread), atomically increments `attempt_num`, mints a new `attempt_id` and `started_at`, and resets that assistant row (`status IN ('failed', 'cancelled')`) to `pending` (`coach_mutated = 0` on the message row; sticky `threads.coach_mutated` preserved). **Every** retry with `action == "apply"` (using `proposal_snapshot_text` so proposal dates stay frozen even across timezone changes or source-thread deletion!) **or** `threads.coach_mutated == 1` **or** `ordinal >= 3` injects the state-inspection guard instructing the CLI to inspect current `coach.db` plans and `llm_dir` files before applying remaining changes. Turn 1 (`ordinal == 1`) re-runs from scratch (`provider_session_id` is `NULL`); Turn 2+ (`ordinal >= 3`) resumes `provider_session_id` with the turn's original `action`. To **revise** rather than re-execute a failed `Apply` on a resumable thread, the user sends a normal read-only `action == "message"` turn (or `fork` with `action == "message"`).
+5. **Cross-provider `Fork` (`POST /threads/{id}/fork`):** creates a new thread (`forked_from_id = id`) on the chosen `provider`/`model` across three explicit modes:
+   - `action == "recover"`: requires `expected_attempt_id` matching the source thread's latest assistant message (`status IN ('failed', 'cancelled')`, else `409 attempt_mismatch` / `invalid_retry_state`). Copies completed prior pairs + state-inspection guard + the failed turn's original user intent and self-contained `proposal_snapshot_text` (persisted onto the new child's `messages.proposal_snapshot_text` at admission so later deletion of the source thread never breaks child retries!), running with write permissions iff the failed turn had `action == "apply"`.
+   - `action == "apply"` (source thread has `open_proposal_message_id == proposal_message_id`): copies completed turns + self-contained `proposal_snapshot_text` onto the child turn + state-inspection guard + the `Apply` instruction (plus optional adjustment `message`), clearing `open_proposal_message_id` on the source thread on admission.
+   - `action == "message"`: copies completed turns + requires non-blank `message` (continuing or revising on another provider in read-only proposal mode).
+   - **Speculative `96 KiB` total argv preparation with `request_dedup`-first precedence:** full `--print=<prompt>` composition and byte measurement run speculatively before `BEGIN IMMEDIATE` (`assistant.json` templates are also validated for NULs and size on load), **deferring** any `404`/`409`/`422` error until `request_dedup` misses as statement 1 inside `BEGIN IMMEDIATE` — so a lost `201` replayed after proposal consumption or source-thread deletion always returns its stored `201` receipt! When `request_dedup` misses, any deferred error is raised immediately, and mutable source-thread state (`open_proposal_message_id`, `expected_attempt_id`, `resumable`, transcript tail) is re-verified inside `BEGIN IMMEDIATE` (recomputing and re-checking the `98,304` UTF-8 byte ceiling if changed). Historical `/fork` context is trimmed newest-first (`proposal_snapshot_text` is treated as mandatory untrimmed payload on `Apply`/`recover` so approved proposal targets are never truncated!); if mandatory content exceeds `98,304` UTF-8 bytes, the endpoint rolls back and returns `422 validation_error` without creating a DB row.
+
+**Configuration & custom starters (`$XDG_CONFIG_HOME/wellness/assistant.json`):**
+
+Per `docs/conventions/web-service.md`, runtime settings and personal starter
+overrides live outside the repository in `$XDG_CONFIG_HOME/wellness/assistant.json`
+(default `~/.config/wellness/assistant.json`, overridable via
+`ASSISTANT_CONFIG_PATH` in tests; absent file uses built-in defaults):
+
+```json
+{
+  "default_provider": "agy",
+  "turn_timeout_sec": 360,
+  "external_mcp_servers": {},
+  "providers": {
+    "agy": {
+      "default_model": "gemini-4-carbon-high",
+      "models": ["gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-neon-high"]
+    },
+    "claude": {
+      "default_model": "sonnet",
+      "models": ["sonnet", "opus"]
+    },
+    "codex": {
+      "models": []
+    }
+  },
+  "starters": []
+}
+```
+
+`GET /config` defines `available` as binary existence (`shutil.which` / fallback
+path); workspace/auth/MCP errors surface as normal turn failures rather than
+startup crashes. Built-in starters (`src/modules/assistant_starters.py`) ship
+four generic workflows safe for version control: `move_workout`
+(`requires_input: true` — single-workout move verifying `from_date` is unworked
+and `to_date` is free, with no multi-day cascades), `edit_plan` (`requires_input: true`),
+`workout_feedback` (`requires_input: false` — runs `garmy-localdb`'s synchronous
+sync tool when available and explicitly reports the latest `sync_status.synced_at`
+timestamp plus any sync failure/cooldown/unconfigured state so stale metrics are
+never presented as current; matches `hr-localdb` `list_sessions` by `workout_date`
+and disambiguates multi-ride captures via `exercise_key`; queries Coach
+plan/logs + Garmin metrics + recent Journal entries), and `progression`
+(`requires_input: false` — invokes the workspace's `progression` skill if
+present, falling back to Coach history progression analysis when no skill is
+installed, and proposes options ending with `[proposal]`). Entries in config
+`starters` with matching `id` override built-in starters; new IDs prepend ahead
+of built-ins.
 
 ## Testing
 

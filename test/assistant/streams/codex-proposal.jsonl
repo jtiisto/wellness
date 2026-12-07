@@ -1,0 +1,7 @@
+{"type":"thread.started","thread_id":"55555555-6666-4777-8888-999999999991"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_0","type":"agent_message","text":"Inspecting schedule window for 2030-01-16..."}}
+{"type":"item.started","item":{"id":"item_1","type":"mcp_tool_call","server":"coach-localdb","tool":"get_workout_plan","arguments":{"start_date":"2030-01-16","end_date":"2030-01-18"}}}
+{"type":"item.started","item":{"id":"item_2","type":"command_execution","command":"rg -n 2030-01-16 plans/"}}
+{"type":"item.completed","item":{"id":"item_3","type":"agent_message","text":"[act] `2030-01-16` is unworked and `2030-01-18` has no scheduled plan.\n\nProposed change: move `2030-01-16` to `2030-01-18`.\n\n[proposal]"}}
+{"type":"turn.completed","usage":{"input_tokens":2100,"cached_input_tokens":512,"output_tokens":168}}

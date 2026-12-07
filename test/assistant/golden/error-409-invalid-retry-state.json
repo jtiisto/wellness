@@ -1,0 +1,4 @@
+{
+  "detail": "Only failed or cancelled turns can be retried.",
+  "error_code": "invalid_retry_state"
+}

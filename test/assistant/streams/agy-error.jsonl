@@ -1,0 +1,3 @@
+{"event":"init","conversation_id":"33333333-4444-4555-8666-777777777773","timestamp":"2030-01-15T18:36:00.000000Z"}
+{"event":"step_update","step_type":"tool","state":"ACTIVE","tool_name":"mcp(coach-localdb/get_workout_logs)","tool_info":{"parameters":{"start_date":"2030-01-10"}}}
+{"event":"result","result":{"status":"ERROR","error":"Quota exhausted for synthetic test model"}}

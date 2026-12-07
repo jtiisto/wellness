@@ -27,11 +27,11 @@ class TestRegistrySeam:
         assert trends["api_prefix"] == "/api/trends"
 
     def test_trends_is_last_in_tab_order(self):
-        # Tab order = MODULES order over the modules that HAVE a tab (headless
-        # entries are filtered out of /api/modules); journal must stay the
+        # Tab order = MODULES order over the modules that HAVE a PWA tab (headless
+        # and pwa=False entries are filtered out of /api/modules); journal must stay the
         # default (first), and the owning modules must register (and migrate)
         # before trends.
-        tabs = [m["id"] for m in MODULES if not m.get("headless")]
+        tabs = [m["id"] for m in MODULES if not m.get("headless") and m.get("pwa", True)]
         assert tabs[-1] == "trends"
         assert tabs[0] == "journal"
 

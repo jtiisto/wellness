@@ -88,3 +88,29 @@ def test_two_analysis_routers_are_isolated(tmp_path):
 
     assert len(client_a.get("/reports/pending").json()) == 1
     assert client_b.get("/reports/pending").json() == []
+
+
+@pytest.mark.unit
+def test_two_assistant_routers_are_isolated(tmp_path):
+    a_db = tmp_path / "a" / "assistant.db"
+    b_db = tmp_path / "b" / "assistant.db"
+    from modules.assistant import create_router
+
+    client_a = _mount(create_router, a_db)
+    client_b = _mount(create_router, b_db)
+
+    with get_db(a_db) as conn:
+        conn.execute(
+            """
+            INSERT INTO threads
+                (title, provider, model, provider_session_id, starter_id,
+                 forked_from_id, open_proposal_message_id, coach_mutated,
+                 created_at, updated_at)
+            VALUES ('Only in A', 'agy', NULL, 'sid-a', NULL, NULL, NULL, 0,
+                    '2030-01-10T10:00:00.000000Z', '2030-01-10T10:00:00.000000Z')
+            """
+        )
+        conn.commit()
+
+    assert len(client_a.get("/threads").json()) == 1
+    assert client_b.get("/threads").json() == []

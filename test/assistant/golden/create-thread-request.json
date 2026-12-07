@@ -1,0 +1,7 @@
+{
+  "client_request_id": "11111111-2222-4333-8444-555555555551",
+  "provider": "agy",
+  "model": "gemini-4-carbon-high",
+  "starter_id": "move_workout",
+  "message": "Move 2030-01-16 strength session to 2030-01-18"
+}

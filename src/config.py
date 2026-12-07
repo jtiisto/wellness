@@ -49,6 +49,21 @@ MODULES = [
         "router_factory": "modules.trends:create_router",
     },
     {
+        # Native-Android + server interactive AI coaching sessions (agy,
+        # claude, codex). Carries a tab on Android (`?client=android`) and no
+        # PWA tab (`pwa: False`), so default `GET /api/modules` continues
+        # returning the 4 PWA tabs.
+        "id": "assistant",
+        "name": "Assistant",
+        "icon": "message-square",
+        "color": "#34d399",
+        "pwa": False,
+        "api_prefix": "/api/assistant",
+        "router_factory": "modules.assistant:create_router",
+        "db_env": "ASSISTANT_DB_PATH",
+        "db_default": DATA_DIR / "assistant.db",
+    },
+    {
         # Headless: an API-only module (heart-rate ingestion from the native
         # client) with no PWA tab, so it carries no name/icon/color and
         # `/api/modules` filters it out. Listed after the UI modules because

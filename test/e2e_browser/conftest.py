@@ -79,6 +79,13 @@ def app_server(tmp_path_factory):
         # The garmin module's OWN storage (device-clock timeline). Not
         # garmy's health DB — that is GARMIN_DB_PATH just below.
         "GARMIN_MODULE_DB_PATH": str(db_dir / "garmin.db"),
+        "ASSISTANT_DB_PATH": str(db_dir / "assistant.db"),
+        "ASSISTANT_CONFIG_PATH": str(db_dir / "no-such-assistant.json"),
+        "ASSISTANT_LLM_DIR": str(db_dir / "assistant_llm_dir"),
+        "ASSISTANT_AGY_SOURCE_HOME": str(db_dir / "agy_source_home"),
+        "ASSISTANT_AGY_BIN": str(db_dir / "no-such-agy"),
+        "ASSISTANT_CLAUDE_BIN": str(db_dir / "no-such-claude"),
+        "ASSISTANT_CODEX_BIN": str(db_dir / "no-such-codex"),
         # Nonexistent by default: trends' external-source cards exercise
         # their available:false paths and no e2e run touches the real
         # ~/.garmy or ~/.bodyspecy DBs.
@@ -113,6 +120,7 @@ def app_server(tmp_path_factory):
         "analysis": Path(env_vars["ANALYSIS_DB_PATH"]),
         "hr": Path(env_vars["HR_DB_PATH"]),
         "garmin": Path(env_vars["GARMIN_MODULE_DB_PATH"]),
+        "assistant": Path(env_vars["ASSISTANT_DB_PATH"]),
     })
 
     port = _find_free_port()
