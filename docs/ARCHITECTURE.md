@@ -683,10 +683,9 @@ from FastAPI's bare `{"detail": "Not Found"}` when
   - `stop_in_progress`: `/stop` could not complete or confirm terminal
     settlement within its strict `3.5s` budget (whether waiting on an initial
     read or `coordinator.lock` — in which case cancellation may not have been
-    recorded yet — or waiting on process-group shutdown, pipe cleanup, `agy`
-    `*.md` sync-back, or the final
-    `BEGIN IMMEDIATE` receipt commit). The **single-flight slot** stays
-    occupied through `VERIFIED_GONE`, pipe cleanup and `agy` sync-back, and
+    recorded yet — or waiting on process-group shutdown, pipe cleanup, or the
+    final `BEGIN IMMEDIATE` receipt commit). The **single-flight slot** stays
+    occupied through `VERIFIED_GONE` and pipe cleanup, and
     `done_event` stays unset until that final receipt commit completes; clients
     keep polling and allow retrying `Stop`.
   - `request_id_conflict`: `client_request_id` reused with a different
@@ -958,12 +957,11 @@ transaction while retaining `request_dedup` (pruned after 24h) and
         If `state.cancel_event` fires at any point *before* `cli_succeeded` is
         latched (including during preflight, the `2s` `status_r` wait, or the
         `250ms` `stdout` drain!), `run_attempt` sets `abort_preflight.set()` and
-        immediately aborts the wait into `finally:` (marking the turn `cancelled`
-        and skipping `agy` sync-back); once `cli_succeeded == True` is latched, a
-        subsequent `cancel_event` leaves outcome and post-success sync-back
-        intact.
+        immediately aborts the wait into `finally:` (marking the turn
+        `cancelled`); once `cli_succeeded == True` is latched, a subsequent
+        `cancel_event` leaves the outcome intact.
      3. In `finally:` (all blocking OS/filesystem/SQLite operations — including
-        `proc.wait()`, `/proc` scans, `agy` `*.md` sync-back, and
+        `proc.wait()`, `/proc` scans and
         `assistant.db` queries — run **off the event loop via
         `asyncio.to_thread`** so `/stop`'s `3.5s` deadline always fires
         promptly):
@@ -992,12 +990,7 @@ transaction while retaining `request_dedup` (pruned after 24h) and
      4. **Next**, cancels/awaits `stdout`, `stderr`, `stdin`, and `status_r`
         tasks under a bounded `1s` timeout (closing `status_r` and pipe
         transports).
-     5. **Next**, on `agy` `action == "apply"` **iff `cli_succeeded == True`**,
-        runs the directory-fd-confined two-phase `*.md` sync-back via
-        `asyncio.to_thread` below (any sync-back conflict or `OSError` flips
-        attempt outcome to `status = 'failed'` with `error_message` before the
-        next step, **without** skipping receipt settlement!).
-     6. **Finally**, runs a supervised, fenced finalization loop that acquires
+     5. **Finally**, runs a supervised, fenced finalization loop that acquires
         the `AttemptCoordinator` lock and — **inside one lock critical section**
         — commits the single atomic `BEGIN IMMEDIATE` settlement
         (`messages`, `attempt_receipts`, `threads` via `asyncio.to_thread`),
@@ -1046,13 +1039,15 @@ transaction while retaining `request_dedup` (pruned after 24h) and
 
 **Mechanical read-only boundary & single vetted MCP registry (`action == "message"` vs `"apply"`):**
 
-Every non-`Apply` execution (Turn 1 and resumed Turn 2+ alike, including any
-delegated subagents, skills, hooks, or MCP startup/tool calls) enforces
-read-only access to `llm_dir` and refuses every write tool of its own
-`coach-localdb` server (the flag's scope is stated below; verified in synthetic fresh +
-resumed integration tests across all three providers, including delegated calls,
-ambient-discovery mutation between validation and launch, and startup
-side-effect blocking):
+On every non-`Apply` execution (Turn 1 and resumed Turn 2+ alike) two things
+are enforced: the model's own tools, delegated subagents included, have
+read-only access to `llm_dir`; and the turn's own `coach-localdb` process
+refuses every write tool (the flag's scope is stated below; verified in
+synthetic fresh + resumed integration tests across all three providers,
+including delegated calls). Outside both: what a vetted MCP server other than
+`coach-localdb` does in its own process, and under `agy` the hooks in the
+coaching directory's `.agents/hooks.json` and the startup of the MCP servers
+in its `.agents/mcp_config.json`, which run as the server user:
 1. **Single vetted MCP registry (`VETTED_MCP_SERVERS`):**
    - Built deterministically from the three in-repo wellness stdio MCP servers
      (`coach-localdb`, `journal-localdb`, `hr-localdb` using
@@ -1080,39 +1075,55 @@ side-effect blocking):
      only the registry entry decides.
    - **Every provider's MCP launch configuration and MCP tool allowlist are
      generated programmatically by Assistant from `VETTED_MCP_SERVERS`, with
-     ambient user/workspace MCP & hook discovery excluded.**
+     the user's global MCP and hook configuration excluded.** `agy`
+     additionally loads the coaching directory's own `.agents/`
+     configuration (below).
 2. **Effective capability & isolation enforcement per CLI provider (fresh & resumed turns):**
-   - **`agy` (isolated `HOME = <data_dir>/agy_home` + isolated `cwd = <data_dir>/agy_workspace`, empirically verified):**
-     - *Assistant-controlled discovery environment (zero ambient discovery):*
-       before releasing `gate_w`, Assistant prepares two `0700` server-owned
-       directories so concurrent mutations or symlinks in `~/.gemini/` or
-       `llm_dir` cannot alter what `agy` discovers or starts:
-       1. `<data_dir>/agy_home`: writes `<agy_home>/.gemini/config/mcp_config.json`
-          atomically from `VETTED_MCP_SERVERS`, writes empty
-          `<agy_home>/.gemini/config/hooks.json` (`{}`), ensures an empty
-          `<agy_home>/.gemini/config/plugins/` directory, writes empty
-          `<agy_home>/.gemini/antigravity-cli/settings.json` (`{}`), copies
-          `antigravity-oauth-token` and `installation_id` (`0600`, `O_NOFOLLOW`
-          — failing preflight before `gate_w` release if missing, unreadable,
-          or a symlink!), links read-only `builtin`, and keeps Assistant's own
-          `conversations/` and `brain/` inside `<agy_home>/.gemini/antigravity-cli/`.
-       2. `<data_dir>/agy_workspace`: contains an empty `.git/` ceiling
-          directory (stopping `agy`'s upward customization walk at
-          `<data_dir>/agy_workspace`!) and a symlink-free (`O_NOFOLLOW`)
-          regular-file mirror of allowed text/skill files from `llm_dir`
-          (`*.md`, `plans/**/*.md`, `skills/**/*`, `.agents/rules/*.md`,
-          `.agents/skills/**/*` — **never** copying `hooks.json`,
-          `mcp_config.json`, `plugins.json`, `plugin.json`, `.mcp.json`, or
-          symlinks!). Preflight verifies before releasing `gate_w` that
-          `<agy_home>/.gemini/config/mcp_config.json` matches
-          `VETTED_MCP_SERVERS`, `<agy_home>/.gemini/config/hooks.json` is the
-          exact generated `{}` file, `<agy_home>/.gemini/config/plugins/` is
-          empty, `<agy_home>/.gemini/antigravity-cli/settings.json` is `{}`, and
-          `<data_dir>/agy_workspace` contains **zero** hook/MCP/plugin config
-          files (`hooks.json`, `mcp_config.json`, `plugins.json`, `plugin.json`,
-          `.mcp.json`) or symlinks.
-     - *`action == "message"`:* runs with `HOME=<data_dir>/agy_home` and
-       `cwd=<data_dir>/agy_workspace`, passing `--settings <inline JSON>` with
+   - **`agy` (isolated `HOME = <data_dir>/agy_home`, `cwd = llm_dir`):**
+     - *Home.* Before releasing `gate_w`, Assistant rewrites the server-owned
+       `0700` directory `<data_dir>/agy_home` on every turn: it writes
+       `<agy_home>/.gemini/config/mcp_config.json` atomically from
+       `VETTED_MCP_SERVERS`, an empty `<agy_home>/.gemini/config/hooks.json`
+       (`{}`), an empty `<agy_home>/.gemini/config/plugins/` directory and an
+       empty `<agy_home>/.gemini/antigravity-cli/settings.json` (`{}`), copies
+       `antigravity-oauth-token` and `installation_id` (`0600`, `O_NOFOLLOW`;
+       the turn fails before `gate_w` release if one is missing, unreadable or
+       a symlink), links `builtin` to the source installation's (an empty
+       directory when the source has none), and keeps Assistant's own
+       `conversations/` and `brain/` inside
+       `<agy_home>/.gemini/antigravity-cli/`. This is the only way to hand
+       `agy` the vetted MCP servers, and it keeps the user's own `~/.gemini`
+       (MCP servers, hooks, plugins, skills, settings) out of the turn.
+     - *Working directory.* `agy` runs in `llm_dir` itself, like `claude` and
+       `codex` (owner, 2026-12-08). Nothing is copied in or out: an Apply
+       turn's edits land in `llm_dir` directly, and they stay there whatever
+       the turn's outcome, as with the other two providers. Assistant never
+       changes `llm_dir`'s mode and writes nothing of its own into it; a
+       missing `llm_dir` is created before launch, as for the other two.
+       This assumes `llm_dir` is not `<data_dir>/agy_home` or a directory
+       inside it. The reverse can hold: with no `llm_dir` configured, the
+       default is the checkout's parent directory, so the server's own
+       checkout and `<data_dir>` (databases, `agy_home`) sit inside the
+       working directory of every provider, `agy` now included. A deployment
+       sets `llm_dir` to the coaching directory.
+     - *What `agy` loads from `llm_dir`* (measured with `agy` 1.5.26 in a
+       synthetic directory, 2026-12-08): `AGENTS.md` and `GEMINI.md` as
+       instructions; the hooks in `.agents/hooks.json`, which run shell
+       commands as the server user; and the MCP servers in
+       `.agents/mcp_config.json`, which are started next to the vetted ones.
+       Under another name their tools are outside the `mcp(<vetted>/*)` allow
+       list; under a vetted server's name the vetted server answered (one
+       trial). Not loaded: a top-level `hooks.json`,
+       `mcp_config.json` or `.mcp.json`, and hooks or MCP servers in a parent
+       directory, with or without a `.git` above `llm_dir`. `agy` wrote no
+       file into the directory. The coaching directory's own `agy`
+       configuration is therefore trusted configuration: it is the owner's
+       directory.
+     - *Older conversations.* A conversation started while `agy` ran in the
+       former `<data_dir>/agy_workspace` copy resumes from `llm_dir`
+       (measured, same date). Assistant no longer reads or writes that directory, and it
+       can be deleted.
+     - *`action == "message"`:* passes `--settings <inline JSON>` with
        `"agentMode": ""` (`default` mode — avoiding `/plan` artifact writes),
        `"toolPermission": "request-review"`, `"allowNonWorkspaceAccess": false`,
        `"statusLine": {"enabled": false}`, `"title": {"enabled": false}`,
@@ -1120,72 +1131,14 @@ side-effect blocking):
        "unsandboxed(*)", "execute_url(*)", "read_url(*)"], "allow":
        ["read_file(*)", *[f"mcp({k}/*)" for k in VETTED_MCP_SERVERS]]}` (never
        `--dangerously-skip-permissions`). Enforced across both the root agent
-       and delegated subagents, and `<data_dir>/agy_workspace` is **never**
-       synced back to `llm_dir` on `message` turns!
-     - *`action == "apply"`:* runs in the same `HOME=<data_dir>/agy_home` and
-       refreshed `cwd=<data_dir>/agy_workspace` (recording baseline SHA-256
-       digests of mirrored `*.md` files at turn start), passing
-       `--mode=accept-edits` (`"agentMode": "accept-edits"`, which works even
-       when `kernel.apparmor_restrict_unprivileged_userns = 1`) and
+       and delegated subagents.
+     - *`action == "apply"`:* passes `--mode=accept-edits` (`"agentMode":
+       "accept-edits"`, which works even when
+       `kernel.apparmor_restrict_unprivileged_userns = 1`) and
        `--settings <inline JSON>` with `"permissions": {"deny": ["command(*)",
        "unsandboxed(*)", "execute_url(*)", "read_url(*)"], "allow":
        ["read_file(*)", "write_file(*)", *[f"mcp({k}/*)" for k in
-       VETTED_MCP_SERVERS]]}`. After `GroupState == VERIFIED_GONE` **and `cli_succeeded == True`**
-       (`status == "SUCCESS"`, `cli_returncode == 0`, and `not
-       state.cancel_event.is_set()` at latch time), a directory-fd-confined two-phase
-       sync-back publishes `*.md` plan changes (confined to top-level `*.md` and
-       `plans/**/*.md`, excluding dotfiles and customization dirs) to the
-       turn-start `turn_llm_dir` (verifying `(st_dev, st_ino)` matches the
-       preflight-mirrored directory inode so a mid-turn workspace swap is
-       rejected, preserving existing file modes on edits, using `0600` on newly
-       created files, and unlinking unpublished temp files on any failure)
-       across edits, creations, and deletions. **All** path lookups in both
-       Phase 1 and Phase 2 walk **every** ancestor component from the opened
-       root directory fd (`agy_workspace` and `llm_dir`) via
-       `os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)`
-       and operate on leaves via `dir_fd=parent_fd` + `O_NOFOLLOW` (closing all
-       opened dir fds in `finally:`, treating any `ELOOP` or `ENOTDIR` on any
-       ancestor under either root as an immediate Phase-1 conflict across **all
-       three** operations!). **Phase 1 (all-before-any check)** validates every
-       changed path up front before writing or unlinking anything:
-       - *Modified existing path (`rel_path in baseline` and workspace SHA
-         differs):* ancestor walk under both roots succeeds with `O_DIRECTORY |
-         O_NOFOLLOW`, leaf in `agy_workspace` is a regular `O_NOFOLLOW` file,
-         and leaf in `llm_dir` (`open(..., O_RDONLY | O_NOFOLLOW,
-         dir_fd=dst_parent_fd)`) is a regular file whose SHA-256 equals
-         `baseline[rel_path]`.
-       - *Newly created path (`rel_path not in baseline`):* ancestor walk under
-         `agy_workspace` succeeds with `O_DIRECTORY | O_NOFOLLOW` and its leaf
-         is a regular `O_NOFOLLOW` file; under `llm_dir`, walking ancestors
-         with `O_DIRECTORY | O_NOFOLLOW` treats `ELOOP`/`ENOTDIR` as a
-         conflict, treats `FileNotFoundError` on an intermediate missing
-         directory as **confirmed destination absence** (no leaf `stat` needed
-         until Phase 2 `mkdir`s it!), and when all parent dirs exist
-         (`dst_parent_fd` opened) requires `os.stat(leaf, dir_fd=dst_parent_fd,
-         follow_symlinks=False)` to raise `FileNotFoundError` (conflict if any
-         file, directory, or symlink exists).
-       - *Deleted mirrored path (`rel_path in baseline`):* **first** verifies
-         workspace-side absence via the `O_DIRECTORY | O_NOFOLLOW` walk under
-         `agy_workspace` (`FileNotFoundError` on an intermediate dir or leaf
-         confirms deletion; `ELOOP`/`ENOTDIR` is a Phase-1 conflict!), **then**
-         walks `llm_dir` with `O_DIRECTORY | O_NOFOLLOW` (`ELOOP`/`ENOTDIR` is
-         a conflict; `FileNotFoundError` on an intermediate dir or leaf is a
-         clean no-op; an existing regular `O_NOFOLLOW` leaf at `dst_parent_fd`
-         must match `baseline[rel_path]`, else conflict!).
-       (Serialized across Assistant turns by single-flight; external out-of-band
-       editors saving during the sub-millisecond Phase-2 `os.replace`/unlink
-       window are best-effort, matching `claude`/`codex` direct `Edit`/`Write`
-       in `llm_dir`, while any Phase-1 conflict aborts **before** any file in
-       `llm_dir` is written or deleted.) **Phase 2** creates missing child
-       directories via `os.mkdir(..., dir_fd=cur_fd)` + `O_DIRECTORY |
-       O_NOFOLLOW` open, writes staged temp files in `dst_parent_fd` +
-       `os.replace(tmp, leaf, src_dir_fd=dst_parent_fd, dst_dir_fd=dst_parent_fd)`,
-       and unlinks verified deleted leaves via `os.unlink(leaf,
-       dir_fd=dst_parent_fd)`. Any Phase-1 conflict or Phase-2 `OSError` marks
-       the attempt `failed` (`error_message` naming the path, leaving any
-       already-applied Phase-2 changes in place for `Retry`'s state-inspection
-       guard) while **still** running the normal atomic receipt/thread
-       settlement.
+       VETTED_MCP_SERVERS]]}`.
    - **`claude`:**
      - Writes an Assistant-owned `<data_dir>/assistant_mcp_config.json`
        generated strictly from `VETTED_MCP_SERVERS`, and passes
@@ -2142,19 +2095,17 @@ Custom queries appear in the Analysis UI alongside built-in queries. The server 
 Assistant executes each conversational turn against the coaching source
 workspace `llm_dir` (resolved in order: `ASSISTANT_LLM_DIR` env var >
 `ANALYSIS_LLM_DIR` env var > `.llm-dir` file in project root > parent directory
-of `wellness/`), using the per-provider subprocess working directory in the
-table below (`<data_dir>/agy_workspace` for `agy`; `llm_dir` for `claude` and
-`codex`) behind a pluggable three-CLI adapter (`src/modules/assistant_cli.py`):
+of `wellness/`), with `llm_dir` as every provider's subprocess working directory, behind a pluggable three-CLI adapter (`src/modules/assistant_cli.py`):
 
 | Provider | Binary resolution | `action == "message"` invocation (via `assistant_gate.py`) | `action == "apply"` invocation (via `assistant_gate.py`) | Prompt transport |
 |---|---|---|---|---|
-| `agy` *(default)* | `ASSISTANT_AGY_BIN` > `PATH` > `~/.local/bin/agy` (`HOME=<data_dir>/agy_home`, `cwd=<data_dir>/agy_workspace`) | `agy [--conversation=SID] --output-format=stream-json --settings=<ro_settings_json> [--model=M] --print=<prompt>` (no `--dangerously-skip-permissions`; isolated `agy_home` + `.git`-ceilinged `agy_workspace` generated from `VETTED_MCP_SERVERS`, excluding ambient discovery) | `agy [--conversation=SID] --mode=accept-edits --output-format=stream-json --settings=<apply_settings_json> [--model=M] --print=<prompt>` (same isolated `agy_home` + `agy_workspace`; syncs changed `*.md` plan files back to `llm_dir` iff `cli_succeeded == True`) | `argv` (`--print=<prompt>`, `stdin=DEVNULL`; total composed `--print=...` UTF-8 bytes validated `<= 96 KiB` after `request_dedup` check) |
+| `agy` *(default)* | `ASSISTANT_AGY_BIN` > `PATH` > `~/.local/bin/agy` (`HOME=<data_dir>/agy_home`, `cwd=llm_dir`) | `agy [--conversation=SID] --output-format=stream-json --settings=<ro_settings_json> [--model=M] --print=<prompt>` (no `--dangerously-skip-permissions`; isolated `agy_home` generated from `VETTED_MCP_SERVERS`) | `agy [--conversation=SID] --mode=accept-edits --output-format=stream-json --settings=<apply_settings_json> [--model=M] --print=<prompt>` (same isolated `agy_home`; edits land in `llm_dir` directly) | `argv` (`--print=<prompt>`, `stdin=DEVNULL`; total composed `--print=...` UTF-8 bytes validated `<= 96 KiB` after `request_dedup` check) |
 | `claude` | `ASSISTANT_CLAUDE_BIN` > `PATH` > `~/.local/bin/claude` (`CLAUDECODE=""`) | `claude -p [--resume SID] --verbose --output-format stream-json --strict-mcp-config --mcp-config <data_dir>/assistant_mcp_config.json --settings '{"disableAllHooks":true,"allowManagedHooksOnly":false}' --permission-mode dontAsk --tools "Read,Glob,Grep,Skill" --allowedTools "Read,Glob,Grep,Skill,<vetted_mcp_tools>" [--model M]` | `claude -p [--resume SID] --verbose --output-format stream-json --strict-mcp-config --mcp-config <data_dir>/assistant_mcp_config.json --settings '{"disableAllHooks":true,"allowManagedHooksOnly":false}' --permission-mode acceptEdits --tools "Read,Glob,Grep,Skill,Edit,Write" --allowedTools "Read,Glob,Grep,Skill,Edit,Write,<vetted_mcp_tools>" [--model M]` | `stdin` (UTF-8 bytes + EOF; `cwd=llm_dir`) |
 | `codex` | `ASSISTANT_CODEX_BIN` > `PATH` > `~/.local/bin/codex` | Turn 1: `codex exec --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="read-only"' -c 'approval_policy="never"' -C <llm_dir> [-m M] -`; Turn 2+: `codex exec resume --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="read-only"' -c 'approval_policy="never"' [-m M] <sid> -` | Turn 1: `codex exec --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="workspace-write"' -c 'approval_policy="never"' -C <llm_dir> [-m M] -`; Turn 2+: `codex exec resume --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="workspace-write"' -c 'approval_policy="never"' [-m M] <sid> -` | `stdin` (UTF-8 bytes + EOF; `cwd=llm_dir`) |
 
 **Stream & subprocess mechanics (verified against installed CLIs):**
 - `subprocess.Popen([sys.executable, "-I", str(GATE_SCRIPT_PATH), ...], start_new_session=True, pass_fds=(gate_r, status_w), close_fds=True)` (with `-I` running `assistant_gate` in isolated mode ignoring `PYTHON*`, `cwd`, and user site-packages while forwarding any CLI `PYTHONPATH` via `WELLNESS_GATE_CLEAN_PYTHONPATH`, child-side `gate_r` and `status_w` closed immediately in the parent after `Popen`, raw `O_NONBLOCK` `stdin` detached immediately while `BufferedWriter` is empty, and all four fds closed after joining `inflight_spawn_future` on failure; `stdout`/`stderr` pipes wrapped in `asyncio` `StreamReader`s with `limit=4 * 1024 * 1024`) pauses `assistant_gate` before CLI launch until `(runner_pgid, runner_birth_id, runner_boot_id)` is independently verified against `proc.pid` and durable on **every** turn, and keeps `proc` unreaped by `asyncio` child watchers until `run_attempt` completes group signalling. Any `(ValueError, asyncio.LimitOverrunError, UnicodeDecodeError)` raised while reading NDJSON frames is caught inside `run_attempt`, terminates the process group, and settles the attempt as `failed` (`"CLI emitted an oversized or invalid stream frame"`). Blank lines and unrecognized event types are ignored; malformed JSON lines are logged (truncated) and skipped unless no valid terminal result event arrives.
-- **Enforced `turn_timeout_sec`, joined preflight workers, pipe-independent leader-exit observation (`status_r` / `status_w`), & `cli_succeeded` latch:** workspace path resolution, pre-release gate setup (`inflight_preflight_future = loop.run_in_executor(None, preflight_fn)` raced only via `asyncio.shield` proxy so `inflight_preflight_future` itself is never cancelled), and the entire CLI streaming phase run inside `asyncio.timeout(config.turn_timeout_sec)` (default `360s`; `TimeoutError` before `cli_succeeded` sets `abort_preflight.set()` and settles as `'failed'` — or `'cancelled'` if `state.cancel_requested` — through the normal `finally:` teardown outside the expired timeout scope, which awaits `asyncio.shield(inflight_preflight_future)` until the worker thread returns before releasing the slot). Parent owns `status_r`; `assistant_gate` exclusively owns `status_w` (`close_fds=True` on CLI child launch so neither the CLI nor descendants inherit `status_w`) and writes `{"event": "cli_exit", "cli_returncode": rc}` + closes `status_w` immediately when the direct CLI child exits. `status_r` starts reading alongside the `stdout` parser before `gate_w` release, and **`state.cancel_event.wait()` is raced against preflight and all three streaming waits** (the main `stdout.readline()`/`status_r` loop, the post-terminal-frame `2s` `status_r` wait, and the post-early-exit `250ms` `stdout.readline()` drain): `cli_succeeded = True` is latched **only** when **both** a valid successful terminal result event **and** `cli_returncode == 0` have arrived while `not state.cancel_event.is_set()`, after which `run_attempt` drives subreaper `assistant_gate` (`SIGTERM`, keeping `assistant_gate` alive through its `pidfd` `SIGKILL` drain and `<attempt_id>.drained` publication) → zombie `SIGKILL` sweep → `await asyncio.to_thread(proc.wait)` → `VERIFIED_GONE` + `<attempt_id>.drained` verification before bounded `1s` pipe/stderr joins, `agy` sync-back, and supervised receipt finalization.
+- **Enforced `turn_timeout_sec`, joined preflight workers, pipe-independent leader-exit observation (`status_r` / `status_w`), & `cli_succeeded` latch:** workspace path resolution, pre-release gate setup (`inflight_preflight_future = loop.run_in_executor(None, preflight_fn)` raced only via `asyncio.shield` proxy so `inflight_preflight_future` itself is never cancelled), and the entire CLI streaming phase run inside `asyncio.timeout(config.turn_timeout_sec)` (default `360s`; `TimeoutError` before `cli_succeeded` sets `abort_preflight.set()` and settles as `'failed'` — or `'cancelled'` if `state.cancel_requested` — through the normal `finally:` teardown outside the expired timeout scope, which awaits `asyncio.shield(inflight_preflight_future)` until the worker thread returns before releasing the slot). Parent owns `status_r`; `assistant_gate` exclusively owns `status_w` (`close_fds=True` on CLI child launch so neither the CLI nor descendants inherit `status_w`) and writes `{"event": "cli_exit", "cli_returncode": rc}` + closes `status_w` immediately when the direct CLI child exits. `status_r` starts reading alongside the `stdout` parser before `gate_w` release, and **`state.cancel_event.wait()` is raced against preflight and all three streaming waits** (the main `stdout.readline()`/`status_r` loop, the post-terminal-frame `2s` `status_r` wait, and the post-early-exit `250ms` `stdout.readline()` drain): `cli_succeeded = True` is latched **only** when **both** a valid successful terminal result event **and** `cli_returncode == 0` have arrived while `not state.cancel_event.is_set()`, after which `run_attempt` drives subreaper `assistant_gate` (`SIGTERM`, keeping `assistant_gate` alive through its `pidfd` `SIGKILL` drain and `<attempt_id>.drained` publication) → zombie `SIGKILL` sweep → `await asyncio.to_thread(proc.wait)` → `VERIFIED_GONE` + `<attempt_id>.drained` verification before bounded `1s` pipe/stderr joins and supervised receipt finalization.
 - For `stdin`-fed providers (`claude`, `codex`), non-blocking raw-FD `stdin` writing (`loop.add_writer` + raw `os.close(fd)`) and a chunked `stderr` reader (retaining a rolling `16 KiB` tail buffer so unbounded `stderr` never exhausts memory) run as concurrent tasks alongside the `stdout.readline()` loop, catching `(BrokenPipeError, ConnectionResetError, OSError)` on `stdin`.
 - **Normalized NDJSON events per provider:**
   - `agy`: `event == "init"` → `conversation_id`; `event == "step_update"` (`step_type == "tool"`, `state == "ACTIVE"`) → `progress_step` from `tool_name` / `tool_info.parameters`; `event == "result"` → requires `result.status == "SUCCESS"` (else raises `RuntimeError(result.error)`), yields `result.response` and `usage` / `duration_seconds` / `num_turns`.

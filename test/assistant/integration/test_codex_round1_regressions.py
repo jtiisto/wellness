@@ -25,11 +25,9 @@ from server import ClientClockMiddleware
 from modules.assistant import create_router
 from modules.assistant_cli import (
     AgyPreflightError,
-    AgySyncConflictError,
-    _mirror_llm_dir_to_agy_workspace,
     build_vetted_mcp_servers,
     plan_provider_launch,
-    sync_agy_workspace_markdown_to_llm_dir,
+    prepare_agy_environment,
 )
 from modules.assistant_config import AssistantConfigError, load_assistant_config
 from modules.assistant_gate import (
@@ -537,35 +535,6 @@ class TestM1CodexRound1Regressions:
 
         _run_async(_run())
 
-    def test_m1_08_scandir_and_second_root_failure_leak_zero_fds(self, tmp_path: Path):
-        """M1-08: Repeated `agy` mirror + sync-back cycles and second-root open errors leak 0 FDs."""
-        llm_dir = tmp_path / "llm"
-        (llm_dir / "plans" / "nested").mkdir(parents=True)
-        (llm_dir / "skills" / "prog").mkdir(parents=True)
-        (llm_dir / "README.md").write_text("# Top\n")
-        (llm_dir / "plans" / "nested" / "week1.md").write_text("# Week 1\n")
-        (llm_dir / "skills" / "prog" / "SKILL.md").write_text("# Skill\n")
-        agy_ws = tmp_path / "agy_ws"
-
-        # Warm-up one cycle before snapshotting open FDs
-        base = _mirror_llm_dir_to_agy_workspace(llm_dir, agy_ws, capture_baseline=True)
-        sync_agy_workspace_markdown_to_llm_dir(agy_ws, llm_dir, base)
-
-        fds_before = len(os.listdir("/proc/self/fd"))
-        for i in range(25):
-            shas = _mirror_llm_dir_to_agy_workspace(llm_dir, agy_ws, capture_baseline=True)
-            (agy_ws / "plans" / "nested" / "week1.md").write_text(f"# Week 1 v{i}\n")
-            sync_agy_workspace_markdown_to_llm_dir(agy_ws, llm_dir, shas)
-
-        # Also test second-root open failure (llm_dir replaced with a symlink before sync-back)
-        bad_llm = tmp_path / "bad_llm_link"
-        os.symlink(str(llm_dir), str(bad_llm))
-        with pytest.raises(AgySyncConflictError):
-            sync_agy_workspace_markdown_to_llm_dir(agy_ws, bad_llm, {})
-
-        fds_after = len(os.listdir("/proc/self/fd"))
-        assert fds_after == fds_before, f"FD leak detected: {fds_before} -> {fds_after}"
-
     def test_m1_09_and_m1_16_proposal_clock_frozen_starter_recovery_and_readonly_retry_clock(
         self, tmp_path: Path, monkeypatch
     ):
@@ -730,23 +699,24 @@ class TestM1CodexRound1Regressions:
         _run_async(_run())
 
     def test_m1_11_and_m1_12_fifo_nonblocking_rejection_and_symlink_socket_dir_protection(
-        self, tmp_path: Path
+        self, tmp_path: Path, monkeypatch
     ):
         """M1-11 & M1-12:
-        - A FIFO at the sync-back destination fails immediately with `O_NONBLOCK`
+        - A FIFO at the `agy` token source fails immediately with `O_NONBLOCK`
           without blocking.
         - A symlink at `assistant_gates` raises `ELOOP` without `chmod`ing the symlink target."""
-        # 1. FIFO at agy_workspace sync-back file
-        ws = tmp_path / "ws"
-        llm = tmp_path / "llm"
-        (ws / ".git").mkdir(parents=True)
-        (llm / "plans").mkdir(parents=True)
-        (ws / "plans").mkdir(parents=True)
-        (ws / "plans" / "p.md").write_text("# New\n")
-        os.mkfifo(llm / "plans" / "p.md")
+        # 1. FIFO at the agy oauth token source
+        src_cli = tmp_path / "agy_src" / ".gemini" / "antigravity-cli"
+        src_cli.mkdir(parents=True)
+        os.mkfifo(src_cli / "antigravity-oauth-token")
+        (src_cli / "installation_id").write_text("synthetic-install-id\n")
+        monkeypatch.setenv("ASSISTANT_AGY_SOURCE_HOME", str(tmp_path / "agy_src"))
         t1 = time.monotonic()
-        with pytest.raises(AgySyncConflictError):
-            sync_agy_workspace_markdown_to_llm_dir(ws, llm, {"plans/p.md": "deadbeef"})
+        with pytest.raises(AgyPreflightError, match="Not a regular file"):
+            prepare_agy_environment(
+                data_dir=tmp_path / "data",
+                vetted_mcp_servers={"coach-localdb": {"command": sys.executable, "args": []}},
+            )
         assert time.monotonic() - t1 < 0.3
 
         # 2. Symlink at assistant_gates directory preserves target permissions (0755)

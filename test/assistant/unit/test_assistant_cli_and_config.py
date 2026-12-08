@@ -1,10 +1,11 @@
-"""Unit tests for Assistant configuration, starters, CLI adapters, two-phase `agy`
-markdown sync-back, NDJSON stream parsers, CommonMark `[proposal]` AST stripping,
+"""Unit tests for Assistant configuration, starters, CLI adapters, the `agy`
+isolated home, NDJSON stream parsers, CommonMark `[proposal]` AST stripping,
 prompt contracts, and shared golden fixtures.
 """
 from __future__ import annotations
 
 import hashlib
+import dataclasses
 import json
 import os
 import re
@@ -30,11 +31,9 @@ from modules.assistant import (
     create_router,
 )
 from modules.assistant_cli import (
-    FORBIDDEN_WORKSPACE_CONFIG_FILES,
     MAX_PRINT_ARG_BYTES,
     STATE_INSPECTION_GUARD,
     AgyPreflightError,
-    AgySyncConflictError,
     CliTurnError,
     NdjsonStreamParser,
     PromptTooLargeError,
@@ -45,6 +44,7 @@ from modules.assistant_cli import (
     compose_fork_prompt,
     compose_retry_prompt,
     compose_turn1_prompt,
+    ensure_launch_cwd_sync,
     format_client_clock,
     format_codex_mcp_toml,
     format_mcp_config_dict,
@@ -53,7 +53,6 @@ from modules.assistant_cli import (
     plan_provider_launch,
     prepare_agy_environment,
     resolve_llm_dir,
-    sync_agy_workspace_markdown_to_llm_dir,
 )
 from modules.assistant_config import (
     AssistantConfigError,
@@ -502,7 +501,7 @@ class TestVettedMcpAndLaunchPlanning:
             llm_dir=llm_dir,
             vetted_mcp_servers=vetted,
         )
-        assert t1_msg.cwd == data_dir / "agy_workspace"
+        assert t1_msg.cwd == llm_dir
         assert t1_msg.env["HOME"] == str(data_dir / "agy_home")
         assert t1_msg.stdin_bytes is None
         assert not any(a.startswith("--conversation=") for a in t1_msg.cli_argv)
@@ -527,6 +526,8 @@ class TestVettedMcpAndLaunchPlanning:
             llm_dir=llm_dir,
             vetted_mcp_servers=vetted,
         )
+        assert t2_apply.cwd == llm_dir
+        assert t2_apply.env["HOME"] == str(data_dir / "agy_home")
         assert t2_apply.cli_argv[0] == "--conversation=conv-2030-001"
         assert "--mode=accept-edits" in t2_apply.cli_argv
         assert not any(a.startswith("--model=") for a in t2_apply.cli_argv)
@@ -583,7 +584,7 @@ class TestVettedMcpAndLaunchPlanning:
         assert c_t1.cli_argv[-2:] == ("--model", "sonnet")
 
         materialize_provider_preflight(
-            c_t1, data_dir=data_dir, llm_dir=llm_dir, vetted_mcp_servers=vetted
+            c_t1, data_dir=data_dir, vetted_mcp_servers=vetted
         )
         assert (data_dir / "assistant_mcp_config.json").is_file()
 
@@ -639,12 +640,7 @@ class TestVettedMcpAndLaunchPlanning:
         assert 'sandbox_mode="workspace-write"' in x_t2.cli_argv
         assert "-C" not in x_t2.cli_argv
         assert x_t2.cli_argv[-4:] == ("-m", "o4-mini", "codex-thread-99", "-")
-        assert (
-            materialize_provider_preflight(
-                x_t2, data_dir=data_dir, llm_dir=llm_dir, vetted_mcp_servers=vetted
-            )
-            == {}
-        )
+        assert materialize_provider_preflight(x_t2, data_dir=data_dir, vetted_mcp_servers=vetted) is None
 
         with pytest.raises(ValueError, match="Unsupported provider"):
             plan_provider_launch(
@@ -741,7 +737,7 @@ class TestVettedMcpAndLaunchPlanning:
             vetted_mcp_servers=vetted,
         )
         materialize_provider_preflight(
-            launch, data_dir=data_dir, llm_dir=llm_dir, vetted_mcp_servers=vetted
+            launch, data_dir=data_dir, vetted_mcp_servers=vetted
         )
 
         if provider == "codex":
@@ -764,11 +760,11 @@ class TestVettedMcpAndLaunchPlanning:
             assert "COACH_MCP_READ_ONLY" not in servers[name]["env"]
 
 
-# ==================== 4. `agy` Isolation & Two-Phase `O_NOFOLLOW` Sync-Back ====================
+# ==================== 4. `agy` Isolated Home & Working Directory ====================
 
 
 @pytest.mark.unit
-class TestAgyEnvironmentAndTwoPhaseSyncBack:
+class TestAgyEnvironment:
     def _setup_source_home(self, tmp_path: Path, monkeypatch) -> Path:
         src_home = tmp_path / "agy_src_home"
         cli_dir = src_home / ".gemini" / "antigravity-cli"
@@ -779,43 +775,17 @@ class TestAgyEnvironmentAndTwoPhaseSyncBack:
         monkeypatch.setenv("ASSISTANT_AGY_SOURCE_HOME", str(src_home))
         return cli_dir
 
-    def test_prepare_agy_environment_isolation_skips_symlinks_and_forbidden_configs(
-        self, tmp_path, monkeypatch
-    ):
+    def _vetted(self, tmp_path: Path) -> dict:
+        return build_vetted_mcp_servers(
+            coach_db_path=tmp_path / "c.db",
+            journal_db_path=tmp_path / "j.db",
+            hr_db_path=tmp_path / "h.db",
+            coach_read_only=False,
+        )
+
+    def test_prepare_agy_environment_rewrites_agy_home(self, tmp_path, monkeypatch):
         self._setup_source_home(tmp_path, monkeypatch)
         data_dir = tmp_path / "data"
-        llm_dir = tmp_path / "llm_dir"
-        (llm_dir / "plans" / "sub").mkdir(parents=True)
-        (llm_dir / "skills" / "progression").mkdir(parents=True)
-        (llm_dir / ".agents" / "rules").mkdir(parents=True)
-        (llm_dir / ".agents" / "skills" / "helper").mkdir(parents=True)
-        (llm_dir / "unrelated_dir").mkdir(parents=True)
-
-        # Allowed files
-        (llm_dir / "OVERVIEW.md").write_text("# Overview\n", encoding="utf-8")
-        (llm_dir / "plans" / "current.md").write_text("# Current Plan\n", encoding="utf-8")
-        (llm_dir / "plans" / "sub" / "week1.md").write_text("# Week 1\n", encoding="utf-8")
-        (llm_dir / "skills" / "progression" / "SKILL.md").write_text("Skill body\n", encoding="utf-8")
-        (llm_dir / ".agents" / "rules" / "safety.md").write_text("Rule body\n", encoding="utf-8")
-        (llm_dir / ".agents" / "skills" / "helper" / "SKILL.md").write_text("Agent skill\n", encoding="utf-8")
-
-        # Forbidden config files at root and inside allowed skill dirs
-        for forbidden_name in FORBIDDEN_WORKSPACE_CONFIG_FILES:
-            (llm_dir / forbidden_name).write_text("{}", encoding="utf-8")
-            (llm_dir / "skills" / forbidden_name).write_text("{}", encoding="utf-8")
-
-        # Symlinks (file + directory) and unallowed files/dotfiles
-        outside_secret = tmp_path / "outside_secret.md"
-        outside_secret.write_text("DO NOT MIRROR\n", encoding="utf-8")
-        outside_dir = tmp_path / "outside_dir"
-        outside_dir.mkdir()
-        (outside_dir / "leaked.md").write_text("DO NOT MIRROR\n", encoding="utf-8")
-
-        os.symlink(outside_secret, llm_dir / "symlink_top.md")
-        os.symlink(outside_secret, llm_dir / "plans" / "symlink_plan.md")
-        os.symlink(outside_dir, llm_dir / "plans" / "symlink_subdir")
-        (llm_dir / ".hidden.md").write_text("hidden\n", encoding="utf-8")
-        (llm_dir / "unrelated_dir" / "notes.md").write_text("ignored\n", encoding="utf-8")
 
         # Pre-seed stale plugin file in agy_home to prove prepare clears it
         stale_plugins = data_dir / "agy_home" / ".gemini" / "config" / "plugins"
@@ -828,14 +798,9 @@ class TestAgyEnvironmentAndTwoPhaseSyncBack:
             hr_db_path=tmp_path / "hr.db",
             coach_read_only=False,
         )
-        agy_home, agy_ws, baseline_shas = prepare_agy_environment(
-            data_dir=data_dir,
-            llm_dir=llm_dir,
-            vetted_mcp_servers=vetted,
-            action="apply",
-        )
+        assert prepare_agy_environment(data_dir=data_dir, vetted_mcp_servers=vetted) is None
+        agy_home = data_dir / "agy_home"
 
-        # Verify agy_home isolation and permissions
         assert stat.S_IMODE(os.lstat(agy_home).st_mode) == 0o700
         assert json.loads((agy_home / ".gemini" / "config" / "hooks.json").read_text()) == {}
         assert json.loads((agy_home / ".gemini" / "antigravity-cli" / "settings.json").read_text()) == {}
@@ -843,187 +808,112 @@ class TestAgyEnvironmentAndTwoPhaseSyncBack:
         assert json.loads((agy_home / ".gemini" / "config" / "mcp_config.json").read_text()) == (
             format_mcp_config_dict(vetted)
         )
-
-        # Verify .git ceiling and mirrored allowlist
-        assert (agy_ws / ".git").is_dir() and list((agy_ws / ".git").iterdir()) == []
-        assert (agy_ws / "OVERVIEW.md").read_text() == "# Overview\n"
-        assert (agy_ws / "plans" / "current.md").read_text() == "# Current Plan\n"
-        assert (agy_ws / "plans" / "sub" / "week1.md").read_text() == "# Week 1\n"
-        assert (agy_ws / "skills" / "progression" / "SKILL.md").read_text() == "Skill body\n"
-        assert (agy_ws / ".agents" / "rules" / "safety.md").read_text() == "Rule body\n"
-        assert (agy_ws / ".agents" / "skills" / "helper" / "SKILL.md").read_text() == "Agent skill\n"
-
-        # Verify symlinks, dotfiles, unrelated dirs, and forbidden config files were excluded
-        assert not (agy_ws / "symlink_top.md").exists()
-        assert not (agy_ws / "plans" / "symlink_plan.md").exists()
-        assert not (agy_ws / "plans" / "symlink_subdir").exists()
-        assert not (agy_ws / ".hidden.md").exists()
-        assert not (agy_ws / "unrelated_dir").exists()
-        for forbidden_name in FORBIDDEN_WORKSPACE_CONFIG_FILES:
-            assert not (agy_ws / forbidden_name).exists()
-            assert not (agy_ws / "skills" / forbidden_name).exists()
-
-        # Baseline SHAs track only sync-back scope (top-level *.md and plans/**/*.md)
-        assert set(baseline_shas.keys()) == {
-            "OVERVIEW.md",
-            "plans/current.md",
-            "plans/sub/week1.md",
-        }
-
-        # On action="message", baseline_shas is empty
-        _, _, msg_shas = prepare_agy_environment(
-            data_dir=data_dir,
-            llm_dir=llm_dir,
-            vetted_mcp_servers=vetted,
-            action="message",
-        )
-        assert msg_shas == {}
+        assert not (data_dir / "agy_workspace").exists()
 
     def test_prepare_agy_environment_rejects_missing_or_symlink_oauth_token(
         self, tmp_path, monkeypatch
     ):
         cli_dir = self._setup_source_home(tmp_path, monkeypatch)
-        vetted = build_vetted_mcp_servers(
-            coach_db_path=tmp_path / "c.db",
-            journal_db_path=tmp_path / "j.db",
-            hr_db_path=tmp_path / "h.db",
-            coach_read_only=False,
-        )
+        vetted = self._vetted(tmp_path)
         token_file = cli_dir / "antigravity-oauth-token"
         token_file.unlink()
 
         with pytest.raises(AgyPreflightError, match="antigravity-oauth-token"):
-            prepare_agy_environment(
-                data_dir=tmp_path / "data1",
-                llm_dir=tmp_path / "llm",
-                vetted_mcp_servers=vetted,
-                action="message",
-            )
+            prepare_agy_environment(data_dir=tmp_path / "data1", vetted_mcp_servers=vetted)
 
         real_secret = tmp_path / "real-token"
         real_secret.write_text("secret\n", encoding="utf-8")
         os.symlink(real_secret, token_file)
 
         with pytest.raises(AgyPreflightError, match="antigravity-oauth-token"):
-            prepare_agy_environment(
-                data_dir=tmp_path / "data2",
-                llm_dir=tmp_path / "llm",
-                vetted_mcp_servers=vetted,
-                action="message",
-            )
+            prepare_agy_environment(data_dir=tmp_path / "data2", vetted_mcp_servers=vetted)
 
-    def test_two_phase_sync_back_modified_created_nested_and_deleted(self, tmp_path, monkeypatch):
-        self._setup_source_home(tmp_path, monkeypatch)
+    @pytest.mark.parametrize("action", ["message", "apply"])
+    @pytest.mark.parametrize("session_id", [None, "conv-2030-007"])
+    def test_agy_launch_runs_in_llm_dir_without_workspace_field(self, tmp_path, action, session_id):
         data_dir = tmp_path / "data"
-        llm_dir = tmp_path / "llm_dir"
-        (llm_dir / "plans").mkdir(parents=True)
-        (llm_dir / "OVERVIEW.md").write_text("v1 overview\n", encoding="utf-8")
-        (llm_dir / "plans" / "keep.md").write_text("unchanged\n", encoding="utf-8")
-        (llm_dir / "plans" / "obsolete.md").write_text("delete me\n", encoding="utf-8")
-        (llm_dir / "non_markdown.txt").write_text("untouched\n", encoding="utf-8")
-
-        vetted = build_vetted_mcp_servers(
-            coach_db_path=tmp_path / "c.db",
-            journal_db_path=tmp_path / "j.db",
-            hr_db_path=tmp_path / "h.db",
-            coach_read_only=False,
-        )
-        _, agy_ws, baseline_shas = prepare_agy_environment(
+        llm_dir = tmp_path / "llm"
+        launch = plan_provider_launch(
+            provider="agy",
+            binary_path=Path("/usr/local/bin/agy"),
+            model=None,
+            action=action,
+            provider_session_id=session_id,
+            prompt="Synthetic prompt",
             data_dir=data_dir,
             llm_dir=llm_dir,
-            vetted_mcp_servers=vetted,
-            action="apply",
+            vetted_mcp_servers=self._vetted(tmp_path),
         )
+        assert launch.cwd == llm_dir
+        assert launch.env["HOME"] == str(data_dir / "agy_home")
+        assert not hasattr(launch, "agy_workspace")
+        assert "agy_workspace" not in {f.name for f in dataclasses.fields(launch)}
 
-        # Simulate agy Apply edits inside agy_workspace:
-        # 1. Modify OVERVIEW.md
-        (agy_ws / "OVERVIEW.md").write_text("v2 overview updated\n", encoding="utf-8")
-        # 2. Create brand-new nested plans/sub/week1.md
-        (agy_ws / "plans" / "sub").mkdir(parents=True)
-        (agy_ws / "plans" / "sub" / "week1.md").write_text("# Block Week 1\n", encoding="utf-8")
-        # 3. Delete plans/obsolete.md
-        (agy_ws / "plans" / "obsolete.md").unlink()
-        # 4. Also add a baseline entry already absent from both roots (clean external deletion no-op)
-        baseline_shas["plans/already_gone.md"] = "0" * 64
-
-        changed = sync_agy_workspace_markdown_to_llm_dir(agy_ws, llm_dir, baseline_shas)
-        assert sorted(changed) == ["OVERVIEW.md", "plans/obsolete.md", "plans/sub/week1.md"]
-        assert (llm_dir / "OVERVIEW.md").read_text() == "v2 overview updated\n"
-        assert (llm_dir / "plans" / "sub" / "week1.md").read_text() == "# Block Week 1\n"
-        assert not (llm_dir / "plans" / "obsolete.md").exists()
-        assert (llm_dir / "plans" / "keep.md").read_text() == "unchanged\n"
-        assert (llm_dir / "non_markdown.txt").read_text() == "untouched\n"
-
-    @pytest.mark.parametrize(
-        "conflict_kind",
-        [
-            "external_edit_on_modified",
-            "external_edit_on_deleted",
-            "destination_already_exists_on_created",
-            "symlink_ancestor_in_llm_dir",
-            "symlink_leaf_in_llm_dir",
-            "symlink_leaf_in_agy_workspace",
-        ],
-    )
-    def test_two_phase_sync_back_rolls_back_all_before_any_on_conflict_or_symlink(
-        self, tmp_path, monkeypatch, conflict_kind
+    @pytest.mark.parametrize("action", ["message", "apply"])
+    def test_agy_preflight_and_launch_cwd_keep_llm_dir_mode_and_never_create_workspace(
+        self, tmp_path, monkeypatch, action
     ):
         self._setup_source_home(tmp_path, monkeypatch)
         data_dir = tmp_path / "data"
-        llm_dir = tmp_path / "llm_dir"
-        (llm_dir / "plans").mkdir(parents=True)
-        # Alphabetically FIRST candidate ("a_first.md") is always valid and modified
-        (llm_dir / "a_first.md").write_text("original-a\n", encoding="utf-8")
-        (llm_dir / "plans" / "z_target.md").write_text("original-z\n", encoding="utf-8")
-
-        vetted = build_vetted_mcp_servers(
-            coach_db_path=tmp_path / "c.db",
-            journal_db_path=tmp_path / "j.db",
-            hr_db_path=tmp_path / "h.db",
-            coach_read_only=False,
-        )
-        _, agy_ws, baseline_shas = prepare_agy_environment(
+        llm_dir = tmp_path / "llm"
+        llm_dir.mkdir()
+        os.chmod(llm_dir, 0o755)
+        (llm_dir / "OVERVIEW.md").write_text("# Synthetic overview\n", encoding="utf-8")
+        vetted = self._vetted(tmp_path)
+        launch = plan_provider_launch(
+            provider="agy",
+            binary_path=Path("/usr/local/bin/agy"),
+            model=None,
+            action=action,
+            provider_session_id=None,
+            prompt="Synthetic prompt",
             data_dir=data_dir,
             llm_dir=llm_dir,
             vetted_mcp_servers=vetted,
-            action="apply",
         )
 
-        # Valid change on alphabetically-first candidate
-        (agy_ws / "a_first.md").write_text("updated-a-must-not-land\n", encoding="utf-8")
+        materialize_provider_preflight(launch, data_dir=data_dir, vetted_mcp_servers=vetted)
+        ensure_launch_cwd_sync(launch, data_dir)
 
-        outside_target = tmp_path / "outside_victim.md"
-        outside_target.write_text("untouched-outside\n", encoding="utf-8")
-        outside_dir = tmp_path / "outside_dir"
-        outside_dir.mkdir()
+        assert stat.S_IMODE(os.lstat(llm_dir).st_mode) == 0o755
+        assert stat.S_IMODE(os.lstat(data_dir / "agy_home").st_mode) == 0o700
+        assert not (data_dir / "agy_workspace").exists()
+        assert sorted(p.name for p in llm_dir.iterdir()) == ["OVERVIEW.md"]
 
-        if conflict_kind == "external_edit_on_modified":
-            (agy_ws / "plans" / "z_target.md").write_text("ws-edit-z\n", encoding="utf-8")
-            (llm_dir / "plans" / "z_target.md").write_text("concurrent-external-edit\n", encoding="utf-8")
-        elif conflict_kind == "external_edit_on_deleted":
-            (agy_ws / "plans" / "z_target.md").unlink()
-            (llm_dir / "plans" / "z_target.md").write_text("concurrent-external-edit\n", encoding="utf-8")
-        elif conflict_kind == "destination_already_exists_on_created":
-            (agy_ws / "plans" / "z_brand_new.md").write_text("ws-created\n", encoding="utf-8")
-            (llm_dir / "plans" / "z_brand_new.md").write_text("external-created\n", encoding="utf-8")
-        elif conflict_kind == "symlink_ancestor_in_llm_dir":
-            (agy_ws / "plans" / "z_sub").mkdir(parents=True)
-            (agy_ws / "plans" / "z_sub" / "week1.md").write_text("new nested\n", encoding="utf-8")
-            os.symlink(outside_dir, llm_dir / "plans" / "z_sub")
-        elif conflict_kind == "symlink_leaf_in_llm_dir":
-            (agy_ws / "plans" / "z_target.md").write_text("ws-edit-z\n", encoding="utf-8")
-            (llm_dir / "plans" / "z_target.md").unlink()
-            os.symlink(outside_target, llm_dir / "plans" / "z_target.md")
-        elif conflict_kind == "symlink_leaf_in_agy_workspace":
-            os.symlink(outside_target, agy_ws / "plans" / "z_symlink.md")
+    def test_agy_launch_cwd_creates_missing_llm_dir_and_rejects_file_or_dangling_symlink(
+        self, tmp_path
+    ):
+        data_dir = tmp_path / "data"
+        vetted = self._vetted(tmp_path)
 
-        with pytest.raises(AgySyncConflictError):
-            sync_agy_workspace_markdown_to_llm_dir(agy_ws, llm_dir, baseline_shas)
+        def _plan(llm_dir: Path):
+            return plan_provider_launch(
+                provider="agy",
+                binary_path=Path("/usr/local/bin/agy"),
+                model=None,
+                action="apply",
+                provider_session_id=None,
+                prompt="Synthetic prompt",
+                data_dir=data_dir,
+                llm_dir=llm_dir,
+                vetted_mcp_servers=vetted,
+            )
 
-        # Phase 1 failed BEFORE Phase 2 touched anything: a_first.md and outside targets remain untouched!
-        assert (llm_dir / "a_first.md").read_text() == "original-a\n"
-        assert outside_target.read_text() == "untouched-outside\n"
-        assert list(outside_dir.iterdir()) == []
+        missing = tmp_path / "missing" / "llm"
+        ensure_launch_cwd_sync(_plan(missing), data_dir)
+        assert missing.is_dir()
+        assert stat.S_IMODE(os.lstat(data_dir / "agy_home").st_mode) == 0o700
+
+        as_file = tmp_path / "llm_file"
+        as_file.write_text("not a directory\n", encoding="utf-8")
+        with pytest.raises(FileExistsError):
+            ensure_launch_cwd_sync(_plan(as_file), data_dir)
+
+        dangling = tmp_path / "llm_dangling"
+        os.symlink(tmp_path / "nowhere" / "llm", dangling)
+        with pytest.raises(FileExistsError):
+            ensure_launch_cwd_sync(_plan(dangling), data_dir)
+        assert not (tmp_path / "nowhere").exists()
 
 
 # ==================== 5. NDJSON Stream Parsers ====================

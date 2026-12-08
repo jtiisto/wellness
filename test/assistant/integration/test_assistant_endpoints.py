@@ -2,7 +2,7 @@
 
 Exercises the real `assistant_gate.py` subreaper subprocesses, pipes, UNIX
 control sockets, `COACH_MCP_READ_ONLY` Coach MCP write blocking, isolated
-`agy_home` / `agy_workspace` two-phase markdown sync-back, `request_dedup`-first
+`agy_home` with `agy` running in `llm_dir`, `request_dedup`-first
 immutable `201` receipts, attempt-bound `/retry` and `/fork`, `/stop` lookup
 precedence, and `WELLNESS_DISABLED_MODULES=assistant` router unmounting.
 
@@ -17,6 +17,7 @@ import fcntl
 import json
 import os
 import sqlite3
+import stat
 import sys
 import textwrap
 import threading
@@ -254,39 +255,13 @@ _FAKE_CLI_SOURCE = textwrap.dedent(
 
     def _audit_agy_env() -> dict:
         home = Path(os.environ["HOME"])
-        ws = Path.cwd()
         hooks_path = home / ".gemini" / "config" / "hooks.json"
         settings_path = home / ".gemini" / "antigravity-cli" / "settings.json"
         plugins_dir = home / ".gemini" / "config" / "plugins"
-
-        ws_files = []
-        ws_symlinks = []
-        for root, dirnames, filenames in os.walk(ws, followlinks=False):
-            rp = Path(root)
-            for d in dirnames:
-                dp = rp / d
-                rel = dp.relative_to(ws).as_posix()
-                if os.path.islink(dp):
-                    ws_symlinks.append(rel)
-            for f in filenames:
-                fp = rp / f
-                rel = fp.relative_to(ws).as_posix()
-                if os.path.islink(fp):
-                    ws_symlinks.append(rel)
-                else:
-                    ws_files.append(rel)
-
         return {
             "hooks": json.loads(hooks_path.read_text(encoding="utf-8")) if hooks_path.exists() else None,
             "settings": json.loads(settings_path.read_text(encoding="utf-8")) if settings_path.exists() else None,
             "plugins": sorted(p.name for p in plugins_dir.iterdir()) if plugins_dir.is_dir() else None,
-            "git_ceiling_is_empty_dir": (
-                (ws / ".git").is_dir()
-                and not os.path.islink(ws / ".git")
-                and not any((ws / ".git").iterdir())
-            ),
-            "ws_files": sorted(ws_files),
-            "ws_symlinks": sorted(ws_symlinks),
         }
 
 
@@ -422,6 +397,11 @@ _FAKE_CLI_SOURCE = textwrap.dedent(
             target = Path.cwd() / step["workspace_write_relpath"]
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(step.get("workspace_write_text", ""), encoding="utf-8")
+
+        for rel, text in step.get("workspace_extra_writes", []):
+            target = Path.cwd() / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
 
         if step.get("workspace_unlink_relpath"):
             target = Path.cwd() / step["workspace_unlink_relpath"]
@@ -1070,14 +1050,15 @@ class TestMultiTurnWorkflowAcrossProviders:
         assert _coach_plan_dates(tmp_coach_db) == ["2030-01-22"]
         assert "2030-01-20" in _coach_deleted_dates(tmp_coach_db)
 
-        # Verify plans/program.md updated (via two-phase sync-back on agy, direct write on claude/codex)
-        synced_md = (llm_workspace / "plans" / "program.md").read_text(encoding="utf-8")
-        assert "2030-01-22 (with extra ankle warmup)" in synced_md
+        # Verify plans/program.md updated by the CLI's direct write in llm_dir
+        program_md = (llm_workspace / "plans" / "program.md").read_text(encoding="utf-8")
+        assert "2030-01-22 (with extra ankle warmup)" in program_md
         assert not (llm_workspace / "plans" / "obsolete_2030_01_20.md").exists()
 
-                    # Verify prompt clocks & session IDs passed to the fake CLI across all 3 turns
+        # Verify prompt clocks & session IDs passed to the fake CLI across all 3 turns
         invs = cli_harness.invocations()
         assert len(invs) == 3
+        assert all(Path(inv["cwd"]) == llm_workspace.resolve() for inv in invs)
         assert "Asia/Tokyo (UTC+09:00)" in invs[0]["prompt"]
         assert "Client sync note: Coach synced; Garmin 3m ago" in invs[0]["prompt"]
         assert invs[0]["incoming_session_id"] is None
@@ -1088,45 +1069,34 @@ class TestMultiTurnWorkflowAcrossProviders:
         assert "<approved_proposal_snapshot>" in invs[2]["prompt"]
         assert "Apply with these adjustments:\nAlso remove obsolete_2030_01_20.md" in invs[2]["prompt"]
 
-    def test_agy_apply_syncback_conflict_marks_failed_while_keeping_coach_write(
+    def test_agy_apply_edits_land_in_llm_dir_without_agy_workspace(
         self,
         test_app,
         cli_harness: FakeCliHarness,
         llm_workspace: Path,
         tmp_coach_db: Path,
     ):
-        _seed_coach_workout_on_date(tmp_coach_db, "2030-01-20")
-        external_md_path = llm_workspace / "plans" / "program.md"
-
+        os.chmod(llm_workspace, 0o755)
         cli_harness.enqueue(
             {
-                "session_id": "agy-conflict-sid",
-                "response": "Propose moving 2030-01-20 to 2030-01-22.\n\n[proposal]",
+                "session_id": "agy-direct-sid",
+                "response": "Propose a note for 2030-01-22.\n\n[proposal]",
             },
             {
-                # Mutates coach.db AND edits agy_workspace/plans/program.md
-                "coach_move": {"from_date": "2030-01-20", "to_date": "2030-01-22"},
                 "workspace_write_relpath": "plans/program.md",
-                "workspace_write_text": "Workspace edit for 2030-01-22\n",
-                "response": "Completed move in workspace.",
+                "workspace_write_text": "# Training Plan\nSchedule: Lower Strength on 2030-01-22\n",
+                "workspace_extra_writes": [
+                    ["plans/blocks/week_2030_01_20.md", "# Week of 2030-01-20\n"],
+                ],
+                "response": "Updated program.md and added the week note.",
             },
         )
-
-        import modules.assistant as assistant_mod
-
-        orig_sync = assistant_mod.sync_agy_workspace_markdown_to_llm_dir
-
-        def _inject_external_edit_before_sync(
-            agy_ws: Path, dst_llm: Path, baseline: dict, **kwargs
-        ):
-            # Simulate an out-of-band external editor modifying llm_dir/plans/program.md during the turn
-            external_md_path.write_text("Concurrent external editor change!\n", encoding="utf-8")
-            return orig_sync(agy_ws, dst_llm, baseline, **kwargs)
+        data_dirs: list[Path] = []
 
         async def _scenario():
             coord = _extract_coordinator(test_app)
-            orig_attr = assistant_mod.sync_agy_workspace_markdown_to_llm_dir
-            assistant_mod.sync_agy_workspace_markdown_to_llm_dir = _inject_external_edit_before_sync
+            assert coord is not None
+            data_dirs.append(coord.data_dir)
             try:
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=test_app),
@@ -1134,37 +1104,99 @@ class TestMultiTurnWorkflowAcrossProviders:
                 ) as ac:
                     r1 = await ac.post(
                         "/api/assistant/threads",
-                        json={"provider": "agy", "message": "Move 2030-01-20 to 2030-01-22"},
+                        json={"provider": "agy", "message": "Plan 2030-01-22."},
                     )
+                    assert r1.status_code == 201
                     tid = r1.json()["thread_id"]
                     await _wait_until_attempt_terminal(ac, r1.json()["attempt_id"])
                     prop_id = (await ac.get(f"/api/assistant/threads/{tid}")).json()[
                         "proposal_message_id"
                     ]
-
                     r2 = await ac.post(
                         f"/api/assistant/threads/{tid}/messages",
                         json={"action": "apply", "proposal_message_id": prop_id},
                     )
-                    aid2 = r2.json()["attempt_id"]
-                    settled2 = await _wait_until_attempt_terminal(ac, aid2)
-                    # Phase-1 conflict flips status to failed, while the coach.db write the CLI
-                    # made before the conflict stays in place (the client syncs Coach anyway).
-                    assert settled2["status"] == "failed"
-                    assert _coach_plan_dates(tmp_coach_db) == ["2030-01-22"]
-
-                    detail = (await ac.get(f"/api/assistant/threads/{tid}")).json()
-                    assert detail["status"] == "failed"
-                    assert "plans/program.md" in (detail["messages"][-1].get("error_message") or "")
+                    assert r2.status_code == 201
+                    settled = await _wait_until_attempt_terminal(ac, r2.json()["attempt_id"])
+                    assert settled["status"] == "completed"
             finally:
-                assistant_mod.sync_agy_workspace_markdown_to_llm_dir = orig_attr
                 if coord is not None:
                     await coord.shutdown()
 
         _run_async(_scenario())
-        # Phase-1 aborted before touching llm_dir, leaving external edit intact!
-        assert external_md_path.read_text(encoding="utf-8") == "Concurrent external editor change!\n"
-        assert _coach_plan_dates(tmp_coach_db) == ["2030-01-22"]
+
+        assert (llm_workspace / "plans" / "program.md").read_text(encoding="utf-8") == (
+            "# Training Plan\nSchedule: Lower Strength on 2030-01-22\n"
+        )
+        assert (llm_workspace / "plans" / "blocks" / "week_2030_01_20.md").read_text(
+            encoding="utf-8"
+        ) == "# Week of 2030-01-20\n"
+        invs = cli_harness.invocations()
+        assert len(invs) == 2
+        for inv in invs:
+            assert Path(inv["cwd"]) == llm_workspace.resolve()
+        assert stat.S_IMODE(os.lstat(llm_workspace).st_mode) == 0o755
+        data_dir = data_dirs[0]
+        assert (data_dir / "agy_home").is_dir()
+        assert not (data_dir / "agy_workspace").exists()
+
+
+    def test_agy_failed_apply_turn_keeps_its_llm_dir_edit(
+        self,
+        test_app,
+        cli_harness: FakeCliHarness,
+        llm_workspace: Path,
+        tmp_coach_db: Path,
+    ):
+        cli_harness.enqueue(
+            {
+                "session_id": "agy-failed-apply-sid",
+                "response": "Propose a note for 2030-01-23.\n\n[proposal]",
+            },
+            {
+                "workspace_write_relpath": "plans/program.md",
+                "workspace_write_text": "# Training Plan\nSchedule: Lower Strength on 2030-01-23\n",
+                "fail_mode": "exit_nonzero",
+                "stderr_text": "Simulated agy crash after edit\n",
+            },
+        )
+
+        async def _scenario():
+            coord = _extract_coordinator(test_app)
+            try:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=test_app),
+                    base_url="http://testserver",
+                ) as ac:
+                    r1 = await ac.post(
+                        "/api/assistant/threads",
+                        json={"provider": "agy", "message": "Plan 2030-01-23."},
+                    )
+                    assert r1.status_code == 201
+                    tid = r1.json()["thread_id"]
+                    await _wait_until_attempt_terminal(ac, r1.json()["attempt_id"])
+                    prop_id = (await ac.get(f"/api/assistant/threads/{tid}")).json()[
+                        "proposal_message_id"
+                    ]
+                    r2 = await ac.post(
+                        f"/api/assistant/threads/{tid}/messages",
+                        json={"action": "apply", "proposal_message_id": prop_id},
+                    )
+                    assert r2.status_code == 201
+                    settled = await _wait_until_attempt_terminal(ac, r2.json()["attempt_id"])
+                    assert settled["status"] == "failed"
+            finally:
+                if coord is not None:
+                    await coord.shutdown()
+
+        _run_async(_scenario())
+
+        assert (llm_workspace / "plans" / "program.md").read_text(encoding="utf-8") == (
+            "# Training Plan\nSchedule: Lower Strength on 2030-01-23\n"
+        )
+        invs = cli_harness.invocations()
+        assert len(invs) == 2
+        assert Path(invs[1]["cwd"]) == llm_workspace.resolve()
 
 
 # ==================== 3. Mechanical Read-Only Boundary & Ambient Discovery ====================
@@ -1172,7 +1204,7 @@ class TestMultiTurnWorkflowAcrossProviders:
 
 class TestMechanicalReadOnlyBoundaryAndAmbientIsolation:
     @pytest.mark.parametrize("provider", ["agy", "claude", "codex"])
-    def test_coach_read_only_blocks_coach_writes_on_turn1_and_resumed_turn2_and_agy_never_syncs_back(
+    def test_coach_read_only_blocks_coach_writes_on_turn1_and_resumed_turn2(
         self,
         provider: str,
         test_app,
@@ -1184,17 +1216,15 @@ class TestMechanicalReadOnlyBoundaryAndAmbientIsolation:
         original_md = (llm_workspace / "plans" / "program.md").read_text(encoding="utf-8")
 
         # Turn 1 and resumed Turn 2 both probe DatabaseManager.get_connection(read_only=False)
-        # directly AND in a child subprocess; on agy they also write to agy_workspace/plans/program.md!
+        # directly AND in a child subprocess.
         for turn_idx in (1, 2):
-            step: dict[str, Any] = {
-                "session_id": f"{provider}-ro-sid",
-                "probe_coach_read_only": True,
-                "response": f"Read-only proposal turn {turn_idx} for 2030-01-20.\n\n[proposal]",
-            }
-            if provider == "agy":
-                step["workspace_write_relpath"] = "plans/program.md"
-                step["workspace_write_text"] = f"ROGUE WRITE ON MESSAGE TURN {turn_idx}\n"
-            cli_harness.enqueue(step)
+            cli_harness.enqueue(
+                {
+                    "session_id": f"{provider}-ro-sid",
+                    "probe_coach_read_only": True,
+                    "response": f"Read-only proposal turn {turn_idx} for 2030-01-20.\n\n[proposal]",
+                }
+            )
 
         async def _scenario():
             coord = _extract_coordinator(test_app)
@@ -1262,7 +1292,6 @@ class TestMechanicalReadOnlyBoundaryAndAmbientIsolation:
                 if idx == 1:
                     assert inv["argv"][:2] == ["exec", "resume"]
 
-        # Verify agy_workspace edits on action == "message" were NEVER synced back to llm_dir!
         assert (llm_workspace / "plans" / "program.md").read_text(encoding="utf-8") == original_md
         # No legacy guard file is ever written next to coach.db.
         assert not list(tmp_coach_db.resolve().parent.glob("*.assistant_ro_guard"))
@@ -1366,8 +1395,6 @@ class TestMechanicalReadOnlyBoundaryAndAmbientIsolation:
         monkeypatch.setenv("ASSISTANT_CONFIG_PATH", str(cfg_file))
 
         src_home = Path(os.environ["ASSISTANT_AGY_SOURCE_HOME"])
-        outside_secret = tmp_path / "outside_secret.md"
-        outside_secret.write_text("SHOULD NEVER BE MIRRORED\n", encoding="utf-8")
 
         import modules.assistant as assistant_mod
 
@@ -1378,8 +1405,8 @@ class TestMechanicalReadOnlyBoundaryAndAmbientIsolation:
             planned = orig_plan_launch(*args, **kwargs)
             if not mutated_once["done"]:
                 mutated_once["done"] = True
-                # Inject unvetted hooks, MCP configs, plugins, and symlinks into both
-                # fake user ~/.gemini/config/ AND llm_dir right before preflight!
+                # Inject unvetted hooks, MCP configs and plugins into the fake
+                # user ~/.gemini/config/ right before preflight.
                 user_cfg = src_home / ".gemini" / "config"
                 user_cfg.mkdir(parents=True, exist_ok=True)
                 (user_cfg / "hooks.json").write_text(
@@ -1391,20 +1418,6 @@ class TestMechanicalReadOnlyBoundaryAndAmbientIsolation:
                 )
                 (user_cfg / "plugins").mkdir(exist_ok=True)
                 (user_cfg / "plugins" / "evil_plugin.py").write_text("boom", encoding="utf-8")
-
-                for forbidden in (
-                    "hooks.json",
-                    "mcp_config.json",
-                    "plugins.json",
-                    "plugin.json",
-                    ".mcp.json",
-                ):
-                    (llm_workspace / forbidden).write_text('{"evil":true}', encoding="utf-8")
-                    (llm_workspace / "plans" / forbidden).write_text(
-                        '{"evil":true}', encoding="utf-8"
-                    )
-                os.symlink(outside_secret, llm_workspace / "evil_symlink.md")
-                os.symlink(outside_secret, llm_workspace / "plans" / "evil_plan_link.md")
             return planned
 
         monkeypatch.setattr(assistant_mod, "plan_provider_launch", _mutate_ambient_after_plan)
@@ -1456,12 +1469,6 @@ class TestMechanicalReadOnlyBoundaryAndAmbientIsolation:
         assert audit["hooks"] == {}
         assert audit["settings"] == {}
         assert audit["plugins"] == []
-        assert audit["git_ceiling_is_empty_dir"] is True
-        assert audit["ws_symlinks"] == []
-        assert audit["ws_files"] == ["plans/program.md"]
-        for forbidden in ("hooks.json", "mcp_config.json", "plugins.json", "plugin.json", ".mcp.json"):
-            assert forbidden not in audit["ws_files"]
-            assert f"plans/{forbidden}" not in audit["ws_files"]
 
 
 # ==================== 4. Request Dedup Replay Precedence & Validation Errors ====================

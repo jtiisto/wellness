@@ -6,7 +6,6 @@ import json
 import os
 import signal
 import sqlite3
-import stat
 import subprocess
 import sys
 import threading
@@ -22,14 +21,10 @@ from fastapi import FastAPI
 
 from modules.assistant import create_router
 from modules.assistant_cli import (
-    AgyPreflightError,
-    AgySyncConflictError,
     MAX_PRINT_ARG_BYTES,
-    _mirror_llm_dir_to_agy_workspace,
     build_proposal_snapshot,
     compose_fork_prompt,
     compose_retry_prompt,
-    sync_agy_workspace_markdown_to_llm_dir,
 )
 from modules.assistant_config import AssistantConfigError, load_assistant_config
 from modules.assistant_gate import (
@@ -594,93 +589,8 @@ class TestM1CodexRound2Regressions:
         assert logged[4].count("<approved_proposal_snapshot>") == 1
         assert "Keep accessories unchanged" in logged[4]
 
-    def test_r2_02_03_04_agy_root_identity_fifo_mirror_mode_preservation_and_failed_replace_cleanup(
-        self, tmp_path: Path, monkeypatch
-    ):
-        """R2-02, R2-03, R2-04 & M1-18 (R2):
-        - `resolve_llm_dir` + `_mirror_llm_dir_to_agy_workspace` rejects a symlink `llm_dir` root (`R2-02`).
-        - Mid-turn `llm_dir` directory inode swap is rejected by `expected_dst_dev_ino` (`R2-02`).
-        - A FIFO placed at a mirror destination inside `agy_workspace` is replaced atomically without blocking (`R2-03`).
-        - Sync-back preserves `0600` / `0640` on edited files, sets `0600` on newly created files, and
-          unlinks its temp file if `os.replace` raises `OSError` (`R2-04`).
-        - `assistant_config` rejects >32,768 UTF-8 byte starter templates (`M1-18`)."""
-        real_ws = tmp_path / "real_ws"
-        (real_ws / "plans").mkdir(parents=True)
-        existing_md = real_ws / "plans" / "private.md"
-        existing_md.write_text("# Private v1\n")
-        os.chmod(existing_md, 0o600)
-
-        shared_md = real_ws / "plans" / "group.md"
-        shared_md.write_text("# Group v1\n")
-        os.chmod(shared_md, 0o640)
-
-        # R2-02a: Symlink at llm_dir root is rejected by preflight (not silently resolved!)
-        sym_ws = tmp_path / "sym_ws"
-        os.symlink(str(real_ws), str(sym_ws))
-        agy_ws = tmp_path / "agy_ws"
-        with pytest.raises(AgyPreflightError):
-            _mirror_llm_dir_to_agy_workspace(sym_ws, agy_ws, capture_baseline=True)
-
-        # R2-03: Place a FIFO inside agy_workspace before mirroring -> cleared/replaced with 0 blocking!
-        (agy_ws / "plans").mkdir(parents=True, exist_ok=True)
-        os.mkfifo(str(agy_ws / "plans" / "private.md"))
-        root_ids: list[tuple[int, int] | None] = []
-        base_shas = _mirror_llm_dir_to_agy_workspace(
-            real_ws, agy_ws, capture_baseline=True, root_identity_out=root_ids
-        )
-        assert len(root_ids) == 1 and root_ids[0] is not None
-        assert stat.S_ISREG(os.lstat(agy_ws / "plans" / "private.md").st_mode)
-
-        # Edit both existing files + create a brand-new plan file in agy_workspace
-        (agy_ws / "plans" / "private.md").write_text("# Private v2\n")
-        (agy_ws / "plans" / "group.md").write_text("# Group v2\n")
-        (agy_ws / "plans" / "created.md").write_text("# Brand new\n")
-
-        # R2-02b: Swapping llm_dir to a different directory inode mid-turn raises AgySyncConflictError!
-        swapped_ws = tmp_path / "swapped_ws"
-        (swapped_ws / "plans").mkdir(parents=True)
-        with pytest.raises(AgySyncConflictError, match="changed mid-turn"):
-            sync_agy_workspace_markdown_to_llm_dir(
-                agy_ws,
-                swapped_ws,
-                base_shas,
-                expected_dst_dev_ino=root_ids[0],
-            )
-
-        # R2-04a: If os.replace fails during Phase 2, the unpublished `.assistant_sync_*.tmp` is removed!
-        orig_replace = os.replace
-
-        def _failing_replace(*args, **kwargs):
-            raise OSError("simulated replace failure")
-
-        monkeypatch.setattr(os, "replace", _failing_replace)
-        with pytest.raises(AgySyncConflictError):
-            sync_agy_workspace_markdown_to_llm_dir(
-                agy_ws,
-                real_ws,
-                base_shas,
-                expected_dst_dev_ino=root_ids[0],
-            )
-        monkeypatch.setattr(os, "replace", orig_replace)
-        leftover_tmps = [p.name for p in (real_ws / "plans").iterdir() if p.name.startswith(".assistant_sync_")]
-        assert leftover_tmps == []
-
-        # R2-04b: Normal sync-back preserves 0600 on private.md, 0640 on group.md, and 0600 on created.md!
-        old_umask = os.umask(0o022)
-        try:
-            changed = sync_agy_workspace_markdown_to_llm_dir(
-                agy_ws,
-                real_ws,
-                base_shas,
-                expected_dst_dev_ino=root_ids[0],
-            )
-        finally:
-            os.umask(old_umask)
-        assert sorted(changed) == ["plans/created.md", "plans/group.md", "plans/private.md"]
-        assert stat.S_IMODE(os.lstat(existing_md).st_mode) == 0o600
-        assert stat.S_IMODE(os.lstat(shared_md).st_mode) == 0o640
-        assert stat.S_IMODE(os.lstat(real_ws / "plans" / "created.md").st_mode) == 0o600
-
+    def test_m1_18_r2_starter_template_utf8_byte_ceiling(self, tmp_path: Path):
+        """M1-18 (R2): `assistant_config` rejects >32,768 UTF-8 byte starter templates."""
         # M1-18: 10,000 four-byte emoji chars (10,000 chars <= 32,768 chars, but 40,000 UTF-8 bytes > 32,768B!)
         bad_cfg = tmp_path / "bad_starter_bytes.json"
         bad_cfg.write_text(
@@ -805,37 +715,14 @@ class TestM1CodexRound2Regressions:
         )
         _run_async(coord.shutdown())
 
-    def test_r3_04_05_06_corrupt_llm_dir_settles_thematic_break_history_and_absent_root_mkdir(
+    def test_r3_04_05_corrupt_llm_dir_settles_and_thematic_break_history(
         self, tmp_path: Path, monkeypatch
     ):
-        """R3-04, R3-05, R3-06:
+        """R3-04, R3-05:
         - R3-04: Error inside `resolve_llm_dir()` after admission settles the turn as `failed`
           and releases `active_attempt` + sets `done_event` instead of wedging the slot.
         - R3-05: Prior assistant response containing Markdown `\\n\\n---\\n\\n` thematic breaks
-          survives `fork -> fail -> fork(recover)` and `/retry` without truncation.
-        - R3-06: Initially-absent `llm_dir` uses exclusive `os.mkdir(..., dir_fd=parent_fd)` and
-          rejects any directory that appeared mid-turn."""
-        # R3-06: Initially-absent llm_dir created exclusively via parent dir_fd
-        agy_ws = tmp_path / "agy_ws_r306"
-        (agy_ws / "plans").mkdir(parents=True)
-        (agy_ws / "plans" / "new_plan.md").write_text("# New Plan\n")
-
-        absent_llm = tmp_path / "absent_at_start"
-        # Case A: external directory appears before sync-back -> FileExistsError -> AgySyncConflictError!
-        absent_llm.mkdir()
-        with pytest.raises(AgySyncConflictError, match="appeared mid-turn"):
-            sync_agy_workspace_markdown_to_llm_dir(
-                agy_ws, absent_llm, {}, dst_existed_at_start=False
-            )
-        absent_llm.rmdir()
-
-        # Case B: genuinely absent -> created exclusively (0700) and synced cleanly!
-        synced = sync_agy_workspace_markdown_to_llm_dir(
-            agy_ws, absent_llm, {}, dst_existed_at_start=False
-        )
-        assert synced == ["plans/new_plan.md"]
-        assert (absent_llm / "plans" / "new_plan.md").read_text() == "# New Plan\n"
-
+          survives `fork -> fail -> fork(recover)` and `/retry` without truncation."""
         # R3-04 & R3-05 via API
         prompt_log = tmp_path / "prompts_r305.jsonl"
         thematic_md = "Paragraph one before rule.\n\n---\n\nParagraph two after rule (2030-01-28)."

@@ -1,11 +1,9 @@
-"""CLI adapters, MCP isolation, two-phase `agy` sync-back, and prompt contracts.
+"""CLI adapters, MCP isolation, and prompt contracts.
 
 Implements:
 - Canonical `VETTED_MCP_SERVERS` builder and per-provider MCP/hook isolation
   for `agy`, `claude`, and `codex`.
-- Isolated `HOME=<data_dir>/agy_home` and `.git`-ceilinged
-  `cwd=<data_dir>/agy_workspace` preparation, preflight verification, and
-  `dir_fd` + `O_NOFOLLOW` ancestor-walked two-phase `*.md` sync-back.
+- Isolated `HOME=<data_dir>/agy_home` preparation for `agy`.
 - Normalized NDJSON stream parsers across `agy`, `claude`, and `codex`.
 - CommonMark AST `[proposal]` detection and stripping via `markdown-it-py`.
 - Prompt composition (`<assistant_contract>`, `<turn_context>`,
@@ -14,8 +12,6 @@ Implements:
 """
 from __future__ import annotations
 
-import errno
-import hashlib
 import json
 import os
 import re
@@ -24,7 +20,6 @@ import stat
 import sys
 import tempfile
 import threading
-import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone, tzinfo
 from pathlib import Path
@@ -35,9 +30,6 @@ from markdown_it import MarkdownIt
 from config import PROJECT_ROOT
 
 MAX_PRINT_ARG_BYTES = 98_304  # 96 KiB ceiling on `--print=<prompt>` UTF-8 bytes
-FORBIDDEN_WORKSPACE_CONFIG_FILES: frozenset[str] = frozenset(
-    {"hooks.json", "mcp_config.json", "plugins.json", "plugin.json", ".mcp.json"}
-)
 
 _MD_COMMONMARK = MarkdownIt("commonmark")
 
@@ -47,11 +39,7 @@ class CliTurnError(RuntimeError):
 
 
 class AgyPreflightError(RuntimeError):
-    """Raised before gate release if `agy_home` or `agy_workspace` isolation fails."""
-
-
-class AgySyncConflictError(RuntimeError):
-    """Raised during Phase 1/2 `agy` `*.md` sync-back when a conflict or symlink is found."""
+    """Raised before gate release if `agy_home` preparation fails."""
 
 
 class PromptTooLargeError(ValueError):
@@ -210,11 +198,7 @@ def format_codex_mcp_toml(vetted_mcp_servers: dict[str, dict[str, Any]]) -> str:
     return "{ " + ", ".join(entries) + " }"
 
 
-# ==================== Low-Level `O_NOFOLLOW` / `dir_fd` Helpers ====================
-
-
-def _sha256_bytes(data: bytes) -> str:
-    return hashlib.sha256(data).hexdigest()
+# ==================== Low-Level `O_NOFOLLOW` Helpers ====================
 
 
 def _atomic_write_nofollow(dst: Path, content: bytes, mode: int = 0o600) -> None:
@@ -312,20 +296,7 @@ def _ensure_dir_0700_nofollow(path: Path) -> None:
     os.close(dir_fd)
 
 
-def _scandir_sorted_names(dir_fd: int) -> list[str]:
-    """List sorted entry names from `dir_fd` without leaking duplicated FDs."""
-    dup_fd = os.dup(dir_fd)
-    try:
-        with os.scandir(dup_fd) as it:
-            return sorted(e.name for e in it)
-    finally:
-        try:
-            os.close(dup_fd)
-        except OSError:
-            pass
-
-
-# ==================== `agy` Isolated Discovery & Two-Phase Sync-Back ====================
+# ==================== `agy` Isolated Home ====================
 
 
 def _get_agy_source_cli_dir() -> Path:
@@ -334,296 +305,13 @@ def _get_agy_source_cli_dir() -> Path:
     return base / ".gemini" / "antigravity-cli"
 
 
-def _is_allowed_mirror_relpath(parts: tuple[str, ...]) -> bool:
-    """True iff `parts` is an allowed text/skill path in `agy_workspace`."""
-    if not parts:
-        return False
-    leaf = parts[-1]
-    if leaf in FORBIDDEN_WORKSPACE_CONFIG_FILES:
-        return False
-
-    # Top-level *.md (excluding dotfiles)
-    if len(parts) == 1:
-        return not leaf.startswith(".") and leaf.endswith(".md")
-
-    top = parts[0]
-    if top == "plans":
-        return (
-            all(not p.startswith(".") for p in parts[1:])
-            and leaf.endswith(".md")
-        )
-    if top == "skills":
-        return all(not p.startswith(".") for p in parts[1:])
-    if top == ".agents" and len(parts) >= 3:
-        sub = parts[1]
-        if sub == "rules" and len(parts) == 3:
-            return not leaf.startswith(".") and leaf.endswith(".md")
-        if sub == "skills":
-            return all(not p.startswith(".") for p in parts[2:])
-    return False
-
-
-def _is_syncback_plan_md_relpath(parts: tuple[str, ...]) -> bool:
-    """True iff `parts` is within `agy` `Apply` sync-back scope (`*.md` or `plans/**/*.md`)."""
-    if not parts:
-        return False
-    if any(p.startswith(".") for p in parts):
-        return False
-    leaf = parts[-1]
-    if not leaf.endswith(".md") or leaf in FORBIDDEN_WORKSPACE_CONFIG_FILES:
-        return False
-    if len(parts) == 1:
-        return True
-    return parts[0] == "plans"
-
-
-def _clear_dir_children_fd(dir_fd: int) -> None:
-    """Recursively remove all entries inside `dir_fd` using only `dir_fd` + `O_NOFOLLOW`."""
-    for name in _scandir_sorted_names(dir_fd):
-        if name in (".", ".."):
-            continue
-        try:
-            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            continue
-        if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
-            sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
-            try:
-                _clear_dir_children_fd(sub_fd)
-            finally:
-                os.close(sub_fd)
-            os.rmdir(name, dir_fd=dir_fd)
-        else:
-            os.unlink(name, dir_fd=dir_fd)
-
-
-def _write_exclusive_leaf_fd(parent_fd: int, leaf: str, data: bytes, mode: int = 0o600) -> None:
-    """Atomically write `leaf` inside `parent_fd` via `O_CREAT | O_EXCL | O_NOFOLLOW` + `os.replace`."""
-    tmp_name = f".assistant_tmp_{uuid.uuid4().hex}.tmp"
-    tmp_fd = os.open(
-        tmp_name,
-        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-        0o600,
-        dir_fd=parent_fd,
-    )
-    try:
-        os.fchmod(tmp_fd, mode)
-        view = memoryview(data)
-        sent = 0
-        while sent < len(view):
-            sent += os.write(tmp_fd, view[sent:])
-    except BaseException:
-        os.close(tmp_fd)
-        try:
-            os.unlink(tmp_name, dir_fd=parent_fd)
-        except OSError:
-            pass
-        raise
-    os.close(tmp_fd)
-    try:
-        os.replace(tmp_name, leaf, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-    except BaseException:
-        try:
-            os.unlink(tmp_name, dir_fd=parent_fd)
-        except OSError:
-            pass
-        raise
-
-
-def _mirror_llm_dir_to_agy_workspace(
-    llm_dir: Path,
-    agy_workspace: Path,
-    *,
-    capture_baseline: bool,
-    abort_event: threading.Event | None = None,
-    root_identity_out: list[tuple[int, int] | None] | None = None,
-) -> dict[str, str]:
-    """Rebuild `<data_dir>/agy_workspace` contents in place using `dir_fd` + `O_NOFOLLOW`."""
-    dst_root_fd = _open_or_create_dir_0700_nofollow(agy_workspace)
-    src_root_fd = -1
-    baseline_shas: dict[str, str] = {}
-    try:
-        _clear_dir_children_fd(dst_root_fd)
-        os.fchmod(dst_root_fd, 0o700)
-
-        # Empty .git/ ceiling stops agy's upward customization walk at agy_workspace.
-        os.mkdir(".git", 0o700, dir_fd=dst_root_fd)
-        git_fd = os.open(".git", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dst_root_fd)
-        try:
-            os.fchmod(git_fd, 0o700)
-        finally:
-            os.close(git_fd)
-
-        try:
-            src_root_fd = os.open(str(llm_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except FileNotFoundError:
-            if root_identity_out is not None:
-                root_identity_out.append(None)
-            return baseline_shas
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                raise AgyPreflightError(
-                    f"llm_dir root cannot be a symlink or non-directory: {llm_dir}"
-                ) from exc
-            if root_identity_out is not None:
-                root_identity_out.append(None)
-            return baseline_shas
-
-        src_st = os.fstat(src_root_fd)
-        if root_identity_out is not None:
-            root_identity_out.append((src_st.st_dev, src_st.st_ino))
-
-        def _ensure_dst_subdir(dir_parts: tuple[str, ...]) -> int:
-            cur = os.dup(dst_root_fd)
-            try:
-                for part in dir_parts:
-                    try:
-                        os.mkdir(part, 0o700, dir_fd=cur)
-                    except FileExistsError:
-                        pass
-                    nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
-                    os.close(cur)
-                    cur = nxt
-                return cur
-            except BaseException:
-                os.close(cur)
-                raise
-
-        max_mirror_file_bytes = 8 * 1024 * 1024
-
-        def _walk_src_dir(src_fd: int, prefix: tuple[str, ...]) -> None:
-            if abort_event is not None and abort_event.is_set():
-                return
-            for name in _scandir_sorted_names(src_fd):
-                if name in (".", "..", ".git") or name in FORBIDDEN_WORKSPACE_CONFIG_FILES:
-                    continue
-                rel_parts = (*prefix, name)
-                try:
-                    st = os.stat(name, dir_fd=src_fd, follow_symlinks=False)
-                except OSError:
-                    continue
-                if stat.S_ISLNK(st.st_mode):
-                    # Never follow or copy symlinks from llm_dir into agy_workspace.
-                    continue
-                if stat.S_ISDIR(st.st_mode):
-                    # Only descend into directories that can hold allowed mirror paths.
-                    top = rel_parts[0]
-                    if top not in ("plans", "skills", ".agents"):
-                        continue
-                    if top == ".agents" and len(rel_parts) == 2 and rel_parts[1] not in ("rules", "skills"):
-                        continue
-                    try:
-                        child_fd = os.open(
-                            name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=src_fd
-                        )
-                    except OSError:
-                        continue
-                    try:
-                        _walk_src_dir(child_fd, rel_parts)
-                    finally:
-                        os.close(child_fd)
-                elif stat.S_ISREG(st.st_mode) and _is_allowed_mirror_relpath(rel_parts):
-                    if st.st_size > max_mirror_file_bytes:
-                        continue
-                    try:
-                        f_fd = os.open(
-                            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=src_fd
-                        )
-                    except OSError:
-                        continue
-                    try:
-                        f_st = os.fstat(f_fd)
-                        if not stat.S_ISREG(f_st.st_mode):
-                            continue
-                        chunks: list[bytes] = []
-                        total = 0
-                        too_large = False
-                        while True:
-                            chunk = os.read(f_fd, 65536)
-                            if not chunk:
-                                break
-                            total += len(chunk)
-                            if total > max_mirror_file_bytes:
-                                too_large = True
-                                break
-                            chunks.append(chunk)
-                        if too_large:
-                            continue
-                        data = b"".join(chunks)
-                    finally:
-                        os.close(f_fd)
-
-                    dst_parent_fd = _ensure_dst_subdir(rel_parts[:-1])
-                    try:
-                        _write_exclusive_leaf_fd(dst_parent_fd, name, data, mode=0o600)
-                    finally:
-                        os.close(dst_parent_fd)
-
-                    if capture_baseline and _is_syncback_plan_md_relpath(rel_parts):
-                        rel_posix = "/".join(rel_parts)
-                        baseline_shas[rel_posix] = _sha256_bytes(data)
-
-        _walk_src_dir(src_root_fd, ())
-        return baseline_shas
-    finally:
-        if src_root_fd >= 0:
-            os.close(src_root_fd)
-        os.close(dst_root_fd)
-
-
-def _verify_agy_environment(
-    agy_home: Path,
-    agy_workspace: Path,
-    expected_mcp_cfg: dict[str, Any],
-) -> None:
-    """Verify `agy_home` and `agy_workspace` invariants immediately before `gate_w` release."""
-    mcp_file = agy_home / ".gemini" / "config" / "mcp_config.json"
-    hooks_file = agy_home / ".gemini" / "config" / "hooks.json"
-    plugins_dir = agy_home / ".gemini" / "config" / "plugins"
-    settings_file = agy_home / ".gemini" / "antigravity-cli" / "settings.json"
-
-    if json.loads(_read_regular_file_nofollow(mcp_file).decode("utf-8")) != expected_mcp_cfg:
-        raise AgyPreflightError("agy_home mcp_config.json failed preflight verification")
-    if json.loads(_read_regular_file_nofollow(hooks_file).decode("utf-8")) != {}:
-        raise AgyPreflightError("agy_home hooks.json failed preflight verification")
-    if json.loads(_read_regular_file_nofollow(settings_file).decode("utf-8")) != {}:
-        raise AgyPreflightError("agy_home settings.json failed preflight verification")
-    if os.path.islink(plugins_dir) or not plugins_dir.is_dir() or any(plugins_dir.iterdir()):
-        raise AgyPreflightError("agy_home plugins/ directory is non-empty or a symlink")
-
-    git_dir = agy_workspace / ".git"
-    if os.path.islink(git_dir) or not git_dir.is_dir() or any(git_dir.iterdir()):
-        raise AgyPreflightError("agy_workspace .git ceiling directory is missing or non-empty")
-
-    for root, dirnames, filenames in os.walk(agy_workspace, followlinks=False):
-        root_p = Path(root)
-        for d in dirnames:
-            dp = root_p / d
-            if os.path.islink(dp):
-                raise AgyPreflightError(f"Symlink directory detected in agy_workspace: {dp}")
-        for fn in filenames:
-            if fn in FORBIDDEN_WORKSPACE_CONFIG_FILES:
-                raise AgyPreflightError(f"Forbidden config file detected in agy_workspace: {fn}")
-            fp = root_p / fn
-            if os.path.islink(fp):
-                raise AgyPreflightError(f"Symlink file detected in agy_workspace: {fp}")
-
-
 def prepare_agy_environment(
     *,
     data_dir: Path,
-    llm_dir: Path,
     vetted_mcp_servers: dict[str, dict[str, Any]],
-    action: str,
-    abort_event: threading.Event | None = None,
-    root_identity_out: list[tuple[int, int] | None] | None = None,
-) -> tuple[Path, Path, dict[str, str]]:
-    """Prepare and verify `<data_dir>/agy_home` and `<data_dir>/agy_workspace`.
-
-    Returns `(agy_home, agy_workspace, baseline_md_shas)`.
-    """
+) -> None:
+    """Rewrite `<data_dir>/agy_home` for this turn."""
     agy_home = data_dir / "agy_home"
-    agy_workspace = data_dir / "agy_workspace"
     _ensure_dir_0700_nofollow(agy_home)
     _ensure_dir_0700_nofollow(agy_home / ".gemini")
     config_dir = agy_home / ".gemini" / "config"
@@ -668,400 +356,6 @@ def prepare_agy_environment(
     else:
         _ensure_dir_0700_nofollow(dst_builtin)
 
-    if abort_event is not None and abort_event.is_set():
-        return agy_home, agy_workspace, {}
-
-    baseline_shas = _mirror_llm_dir_to_agy_workspace(
-        llm_dir,
-        agy_workspace,
-        capture_baseline=(action == "apply"),
-        abort_event=abort_event,
-        root_identity_out=root_identity_out,
-    )
-    if abort_event is not None and abort_event.is_set():
-        return agy_home, agy_workspace, baseline_shas
-
-    _verify_agy_environment(agy_home, agy_workspace, mcp_payload)
-    return agy_home, agy_workspace, baseline_shas
-
-
-def _open_root_dir_nofollow(root: Path) -> int:
-    try:
-        return os.open(str(root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    except OSError as exc:
-        raise AgySyncConflictError(f"Failed to open root directory {root}: {exc}") from exc
-
-
-def _walk_ancestor_dir_fds(root_fd: int, dir_parts: tuple[str, ...], root_label: str) -> int | None:
-    """Walk every ancestor component from `root_fd` with `O_DIRECTORY | O_NOFOLLOW`.
-
-    Returns an opened `dir_fd` (always duplicated from `root_fd` when `dir_parts`
-    is empty so callers unconditionally close it), returns `None` on `ENOENT`
-    (intermediate directory absent), and raises `AgySyncConflictError` on `ELOOP`
-    / `ENOTDIR` / any other `OSError`.
-    """
-    cur = os.dup(root_fd)
-    try:
-        for idx, part in enumerate(dir_parts):
-            rel = "/".join(dir_parts[: idx + 1])
-            try:
-                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur)
-            except FileNotFoundError:
-                os.close(cur)
-                return None
-            except OSError as exc:
-                raise AgySyncConflictError(
-                    f"Invalid or symlink ancestor '{rel}' under {root_label}: {exc}"
-                ) from exc
-            os.close(cur)
-            cur = nxt
-        return cur
-    except BaseException:
-        try:
-            os.close(cur)
-        except OSError:
-            pass
-        raise
-
-
-def _read_leaf_regular_nofollow_with_mode(
-    parent_fd: int,
-    leaf: str,
-    rel_path: str,
-    root_label: str,
-    max_bytes: int = 16 * 1024 * 1024,
-) -> tuple[bytes, int]:
-    try:
-        fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent_fd)
-    except OSError as exc:
-        raise AgySyncConflictError(
-            f"Cannot open regular leaf '{rel_path}' under {root_label}: {exc}"
-        ) from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise AgySyncConflictError(
-                f"Non-regular file at '{rel_path}' under {root_label}"
-            )
-        if st.st_size > max_bytes:
-            raise AgySyncConflictError(
-                f"File '{rel_path}' under {root_label} exceeds size limit"
-            )
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > max_bytes:
-                raise AgySyncConflictError(
-                    f"File '{rel_path}' under {root_label} exceeded size limit while reading"
-                )
-            chunks.append(chunk)
-        return b"".join(chunks), stat.S_IMODE(st.st_mode)
-    finally:
-        os.close(fd)
-
-
-def _read_leaf_regular_nofollow(
-    parent_fd: int,
-    leaf: str,
-    rel_path: str,
-    root_label: str,
-    max_bytes: int = 16 * 1024 * 1024,
-) -> bytes:
-    data, _ = _read_leaf_regular_nofollow_with_mode(
-        parent_fd, leaf, rel_path, root_label, max_bytes=max_bytes
-    )
-    return data
-
-
-def _scan_workspace_plan_md_paths(ws_root_fd: int) -> set[str]:
-    """Scan `agy_workspace` for top-level `*.md` and `plans/**/*.md` via `dir_fd` + `O_NOFOLLOW`."""
-    found: set[str] = set()
-
-    for name in _scandir_sorted_names(ws_root_fd):
-        if name.startswith("."):
-            continue
-        if name.endswith(".md"):
-            try:
-                st = os.stat(name, dir_fd=ws_root_fd, follow_symlinks=False)
-            except OSError as exc:
-                raise AgySyncConflictError(f"Failed to stat '{name}' in agy_workspace: {exc}") from exc
-            if not stat.S_ISREG(st.st_mode):
-                raise AgySyncConflictError(f"Non-regular file or symlink '{name}' in agy_workspace")
-            found.add(name)
-        elif name == "plans":
-            try:
-                st = os.stat(name, dir_fd=ws_root_fd, follow_symlinks=False)
-            except OSError as exc:
-                raise AgySyncConflictError(f"Failed to stat 'plans' in agy_workspace: {exc}") from exc
-            if not stat.S_ISDIR(st.st_mode):
-                raise AgySyncConflictError("'plans' in agy_workspace is not a real directory")
-            plans_fd = os.open("plans", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=ws_root_fd)
-            try:
-                _scan_plans_subtree(plans_fd, ("plans",), found)
-            finally:
-                os.close(plans_fd)
-    return found
-
-
-def _scan_plans_subtree(dir_fd: int, prefix: tuple[str, ...], found: set[str]) -> None:
-    for name in _scandir_sorted_names(dir_fd):
-        if name.startswith("."):
-            continue
-        rel_parts = (*prefix, name)
-        rel_str = "/".join(rel_parts)
-        try:
-            st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
-        except OSError as exc:
-            raise AgySyncConflictError(f"Failed to stat '{rel_str}' in agy_workspace: {exc}") from exc
-        if stat.S_ISLNK(st.st_mode):
-            raise AgySyncConflictError(f"Symlink '{rel_str}' forbidden in agy_workspace")
-        if stat.S_ISDIR(st.st_mode):
-            sub_fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
-            try:
-                _scan_plans_subtree(sub_fd, rel_parts, found)
-            finally:
-                os.close(sub_fd)
-        elif stat.S_ISREG(st.st_mode):
-            if name.endswith(".md"):
-                found.add(rel_str)
-
-
-def sync_agy_workspace_markdown_to_llm_dir(
-    agy_workspace: Path,
-    llm_dir: Path,
-    baseline_shas: dict[str, str],
-    *,
-    expected_dst_dev_ino: tuple[int, int] | None = None,
-    dst_existed_at_start: bool | None = None,
-) -> list[str]:
-    """Directory-fd-confined two-phase `*.md` sync-back from `agy_workspace` to `llm_dir`.
-
-    Phase 1 validates every modified, newly created, and deleted `*.md` path across
-    both roots using `O_DIRECTORY | O_NOFOLLOW` ancestor walks before mutating any
-    file in `llm_dir`. Phase 2 applies verified writes and unlinks via `dir_fd`,
-    preserving existing file modes on edits and using `0o600` on newly created files.
-    """
-    ws_root_fd = _open_root_dir_nofollow(agy_workspace)
-    try:
-        if dst_existed_at_start is False:
-            llm_dir.parent.mkdir(parents=True, exist_ok=True)
-            parent_fd = _open_root_dir_nofollow(llm_dir.parent)
-            try:
-                try:
-                    os.mkdir(llm_dir.name, 0o700, dir_fd=parent_fd)
-                except FileExistsError as exc:
-                    raise AgySyncConflictError(
-                        f"llm_dir did not exist at turn start and appeared mid-turn: {llm_dir}"
-                    ) from exc
-                except OSError as exc:
-                    raise AgySyncConflictError(
-                        f"Failed creating initially-absent llm_dir {llm_dir}: {exc}"
-                    ) from exc
-                try:
-                    dst_root_fd = os.open(
-                        llm_dir.name,
-                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                        dir_fd=parent_fd,
-                    )
-                except OSError as exc:
-                    raise AgySyncConflictError(
-                        f"Invalid newly-created llm_dir {llm_dir}: {exc}"
-                    ) from exc
-            finally:
-                os.close(parent_fd)
-        else:
-            if expected_dst_dev_ino is None and not os.path.lexists(llm_dir):
-                llm_dir.mkdir(parents=True, exist_ok=True)
-            dst_root_fd = _open_root_dir_nofollow(llm_dir)
-    except BaseException:
-        os.close(ws_root_fd)
-        raise
-
-    try:
-        if expected_dst_dev_ino is not None:
-            dst_st = os.fstat(dst_root_fd)
-            if (dst_st.st_dev, dst_st.st_ino) != expected_dst_dev_ino:
-                raise AgySyncConflictError(
-                    "llm_dir root directory changed mid-turn; refusing sync-back"
-                )
-
-        ws_paths = _scan_workspace_plan_md_paths(ws_root_fd)
-        all_candidates = sorted(ws_paths | set(baseline_shas.keys()))
-
-        # Phase 1: all-before-any conflict validation
-        planned_ops: list[tuple[str, tuple[str, ...], bytes, int]] = []
-        for rel_path in all_candidates:
-            parts = tuple(rel_path.split("/"))
-            if not _is_syncback_plan_md_relpath(parts):
-                raise AgySyncConflictError(f"Path outside markdown sync-back scope: '{rel_path}'")
-            dir_parts, leaf = parts[:-1], parts[-1]
-
-            if rel_path in ws_paths:
-                ws_parent_fd = _walk_ancestor_dir_fds(ws_root_fd, dir_parts, "agy_workspace")
-                if ws_parent_fd is None:
-                    raise AgySyncConflictError(f"Missing workspace parent for '{rel_path}'")
-                try:
-                    ws_bytes = _read_leaf_regular_nofollow(
-                        ws_parent_fd, leaf, rel_path, "agy_workspace"
-                    )
-                finally:
-                    os.close(ws_parent_fd)
-                ws_sha = _sha256_bytes(ws_bytes)
-
-                if rel_path in baseline_shas:
-                    if ws_sha == baseline_shas[rel_path]:
-                        continue  # Unchanged
-                    # Modified existing path: destination must exist as regular file matching baseline.
-                    dst_parent_fd = _walk_ancestor_dir_fds(dst_root_fd, dir_parts, "llm_dir")
-                    if dst_parent_fd is None:
-                        raise AgySyncConflictError(
-                            f"Concurrent external deletion conflict on modified '{rel_path}'"
-                        )
-                    try:
-                        dst_bytes, dst_mode = _read_leaf_regular_nofollow_with_mode(
-                            dst_parent_fd, leaf, rel_path, "llm_dir"
-                        )
-                    finally:
-                        os.close(dst_parent_fd)
-                    if _sha256_bytes(dst_bytes) != baseline_shas[rel_path]:
-                        raise AgySyncConflictError(
-                            f"Concurrent external edit conflict on '{rel_path}'"
-                        )
-                    planned_ops.append(("write", parts, ws_bytes, dst_mode))
-                else:
-                    # Newly created path: intermediate ENOENT confirms absence; ELOOP/ENOTDIR conflicts.
-                    dst_parent_fd = _walk_ancestor_dir_fds(dst_root_fd, dir_parts, "llm_dir")
-                    if dst_parent_fd is not None:
-                        try:
-                            try:
-                                os.stat(leaf, dir_fd=dst_parent_fd, follow_symlinks=False)
-                                raise AgySyncConflictError(
-                                    f"Destination '{rel_path}' already exists in llm_dir"
-                                )
-                            except FileNotFoundError:
-                                pass
-                        finally:
-                            os.close(dst_parent_fd)
-                    planned_ops.append(("write", parts, ws_bytes, 0o600))
-            else:
-                # Deleted mirrored path (rel_path in baseline_shas):
-                # 1. Verify workspace-side absence with O_DIRECTORY | O_NOFOLLOW walk.
-                ws_parent_fd = _walk_ancestor_dir_fds(ws_root_fd, dir_parts, "agy_workspace")
-                if ws_parent_fd is not None:
-                    try:
-                        try:
-                            os.stat(leaf, dir_fd=ws_parent_fd, follow_symlinks=False)
-                            raise AgySyncConflictError(
-                                f"Unexpected non-regular leaf remaining at '{rel_path}' in agy_workspace"
-                            )
-                        except FileNotFoundError:
-                            pass
-                    finally:
-                        os.close(ws_parent_fd)
-
-                # 2. Walk llm_dir with O_DIRECTORY | O_NOFOLLOW.
-                dst_parent_fd = _walk_ancestor_dir_fds(dst_root_fd, dir_parts, "llm_dir")
-                if dst_parent_fd is None:
-                    continue  # Already deleted externally -> clean no-op
-                try:
-                    try:
-                        st = os.stat(leaf, dir_fd=dst_parent_fd, follow_symlinks=False)
-                    except FileNotFoundError:
-                        continue  # Already deleted externally -> clean no-op
-                    if not stat.S_ISREG(st.st_mode):
-                        raise AgySyncConflictError(
-                            f"Destination '{rel_path}' in llm_dir is not a regular file"
-                        )
-                    dst_bytes = _read_leaf_regular_nofollow(
-                        dst_parent_fd, leaf, rel_path, "llm_dir"
-                    )
-                    if _sha256_bytes(dst_bytes) != baseline_shas[rel_path]:
-                        raise AgySyncConflictError(
-                            f"Concurrent external edit conflict on deleted '{rel_path}'"
-                        )
-                    planned_ops.append(("unlink", parts, b"", 0))
-                finally:
-                    os.close(dst_parent_fd)
-
-        # Phase 2: apply verified writes and unlinks via dir_fd + O_NOFOLLOW
-        changed_paths: list[str] = []
-        for op, parts, content, target_mode in planned_ops:
-            rel_path = "/".join(parts)
-            dir_parts, leaf = parts[:-1], parts[-1]
-            if op == "write":
-                cur_fd = os.dup(dst_root_fd)
-                try:
-                    for part in dir_parts:
-                        try:
-                            os.mkdir(part, 0o700, dir_fd=cur_fd)
-                        except FileExistsError:
-                            pass
-                        nxt_fd = os.open(
-                            part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd
-                        )
-                        os.close(cur_fd)
-                        cur_fd = nxt_fd
-
-                    tmp_name = f".assistant_sync_{uuid.uuid4().hex}.tmp"
-                    tmp_fd = os.open(
-                        tmp_name,
-                        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                        0o600,
-                        dir_fd=cur_fd,
-                    )
-                    try:
-                        os.fchmod(tmp_fd, target_mode)
-                        view = memoryview(content)
-                        sent = 0
-                        while sent < len(view):
-                            sent += os.write(tmp_fd, view[sent:])
-                        os.fsync(tmp_fd)
-                    except BaseException:
-                        os.close(tmp_fd)
-                        try:
-                            os.unlink(tmp_name, dir_fd=cur_fd)
-                        except OSError:
-                            pass
-                        raise
-                    os.close(tmp_fd)
-                    try:
-                        os.replace(tmp_name, leaf, src_dir_fd=cur_fd, dst_dir_fd=cur_fd)
-                    except BaseException:
-                        try:
-                            os.unlink(tmp_name, dir_fd=cur_fd)
-                        except OSError:
-                            pass
-                        raise
-                except OSError as exc:
-                    raise AgySyncConflictError(
-                        f"Failed applying markdown sync-back for '{rel_path}': {exc}"
-                    ) from exc
-                finally:
-                    os.close(cur_fd)
-                changed_paths.append(rel_path)
-            elif op == "unlink":
-                dst_parent_fd = _walk_ancestor_dir_fds(dst_root_fd, dir_parts, "llm_dir")
-                if dst_parent_fd is not None:
-                    try:
-                        os.unlink(leaf, dir_fd=dst_parent_fd)
-                        changed_paths.append(rel_path)
-                    except FileNotFoundError:
-                        pass
-                    except OSError as exc:
-                        raise AgySyncConflictError(
-                            f"Failed unlinking '{rel_path}' during sync-back: {exc}"
-                        ) from exc
-                    finally:
-                        os.close(dst_parent_fd)
-        return changed_paths
-    finally:
-        os.close(ws_root_fd)
-        os.close(dst_root_fd)
-
 
 # ==================== CLI Invocation Builders ====================
 
@@ -1075,16 +369,13 @@ class PlannedCliLaunch:
     cwd: Path
     env: dict[str, str]
     stdin_bytes: bytes | None
-    agy_workspace: Path | None = None
 
 
 def ensure_launch_cwd_sync(launch: PlannedCliLaunch, data_dir: Path) -> None:
-    """Create and verify working directories inside the joined spawn executor worker."""
+    """Create working directories inside the joined spawn executor worker (never chmods `cwd`)."""
     if launch.provider == "agy":
         _ensure_dir_0700_nofollow(data_dir / "agy_home")
-        _ensure_dir_0700_nofollow(launch.cwd)
-    else:
-        launch.cwd.mkdir(parents=True, exist_ok=True)
+    launch.cwd.mkdir(parents=True, exist_ok=True)
 
 
 def plan_provider_launch(
@@ -1107,7 +398,6 @@ def plan_provider_launch(
 
     if provider == "agy":
         agy_home = data_dir / "agy_home"
-        agy_workspace = data_dir / "agy_workspace"
 
         env = dict(base_env)
         env["HOME"] = str(agy_home)
@@ -1167,10 +457,9 @@ def plan_provider_launch(
             action=action,
             cli_bin=cli_bin,
             cli_argv=tuple(argv),
-            cwd=agy_workspace,
+            cwd=llm_dir,
             env=env,
             stdin_bytes=None,
-            agy_workspace=agy_workspace,
         )
 
     if provider == "claude":
@@ -1264,36 +553,21 @@ def materialize_provider_preflight(
     launch: PlannedCliLaunch,
     *,
     data_dir: Path,
-    llm_dir: Path,
     vetted_mcp_servers: dict[str, dict[str, Any]],
     abort_event: threading.Event | None = None,
-    root_identity_out: list[tuple[int, int] | None] | None = None,
-) -> dict[str, str]:
-    """Materialize and verify provider isolation files while `assistant_gate` is paused.
-
-    Returns `agy` baseline markdown SHA-256 map on `agy` `apply` turns (`{}` otherwise).
-    """
+) -> None:
+    """Materialize provider isolation files while `assistant_gate` is paused."""
     if abort_event is not None and abort_event.is_set():
-        return {}
+        return
     if launch.provider == "agy":
-        _, _, baseline_shas = prepare_agy_environment(
-            data_dir=data_dir,
-            llm_dir=llm_dir,
-            vetted_mcp_servers=vetted_mcp_servers,
-            action=launch.action,
-            abort_event=abort_event,
-            root_identity_out=root_identity_out,
-        )
-        return baseline_shas
-    if launch.provider == "claude":
+        prepare_agy_environment(data_dir=data_dir, vetted_mcp_servers=vetted_mcp_servers)
+    elif launch.provider == "claude":
         mcp_cfg_path = data_dir / "assistant_mcp_config.json"
         _atomic_write_nofollow(
             mcp_cfg_path,
             (json.dumps(format_mcp_config_dict(vetted_mcp_servers), indent=2) + "\n").encode("utf-8"),
             mode=0o600,
         )
-        return {}
-    return {}
 
 
 # ==================== NDJSON Stream Parsers ====================

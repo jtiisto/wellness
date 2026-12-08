@@ -33,7 +33,6 @@ from config import PROJECT_ROOT, get_module_db_path
 
 from .assistant_cli import (
     AgyPreflightError,
-    AgySyncConflictError,
     CliTurnError,
     NdjsonStreamParser,
     PlannedCliLaunch,
@@ -55,7 +54,6 @@ from .assistant_cli import (
     parse_and_strip_proposal,
     plan_provider_launch,
     resolve_llm_dir,
-    sync_agy_workspace_markdown_to_llm_dir,
 )
 from .assistant_config import (
     SUPPORTED_PROVIDERS,
@@ -637,13 +635,12 @@ class AttemptCoordinator:
         self,
         state: AttemptState,
         launch: PlannedCliLaunch,
-        turn_llm_dir: Path,
         vetted_mcps: dict[str, dict[str, Any]],
         pgid: int,
         birth_id: str,
         boot_id: str,
         abort_preflight: threading.Event,
-    ) -> tuple[dict[str, str], tuple[int, int] | None, bool]:
+    ) -> None:
         """Off-loop preflight executed via un-cancelled `loop.run_in_executor` future."""
         record_runner_started(
             self.acc,
@@ -654,20 +651,13 @@ class AttemptCoordinator:
             runner_boot_id=boot_id,
         )
         if abort_preflight.is_set():
-            return {}, None, False
-
-        root_id_box: list[tuple[int, int] | None] = []
-        agy_baseline = materialize_provider_preflight(
+            return
+        materialize_provider_preflight(
             launch,
             data_dir=self.data_dir,
-            llm_dir=turn_llm_dir,
             vetted_mcp_servers=vetted_mcps,
             abort_event=abort_preflight,
-            root_identity_out=root_id_box,
         )
-        agy_root_id = root_id_box[0] if root_id_box else None
-        agy_dst_existed = agy_root_id is not None
-        return agy_baseline, agy_root_id, agy_dst_existed
 
     @staticmethod
     def _wait_proc_sync(proc: subprocess.Popen) -> int:
@@ -1012,9 +1002,6 @@ class AttemptCoordinator:
         stream_tasks: list[asyncio.Task] = []
 
         launch: PlannedCliLaunch | None = None
-        agy_baseline_shas: dict[str, str] = {}
-        agy_root_dev_ino: tuple[int, int] | None = None
-        agy_dst_existed: bool | None = None
         stderr_tail = bytearray()
 
         outcome_status = "failed"
@@ -1123,7 +1110,6 @@ class AttemptCoordinator:
                     self._run_preflight_sync,
                     state,
                     launch,
-                    turn_llm_dir,
                     vetted_mcps,
                     pgid,
                     runner_birth_id,
@@ -1145,11 +1131,7 @@ class AttemptCoordinator:
                         except (asyncio.CancelledError, Exception):
                             pass
                         raise _AttemptCancelled()
-                    (
-                        agy_baseline_shas,
-                        agy_root_dev_ino,
-                        agy_dst_existed,
-                    ) = shield_waiter.result()
+                    shield_waiter.result()
                 finally:
                     if not cancel_waiter.done():
                         cancel_waiter.cancel()
@@ -1428,15 +1410,7 @@ class AttemptCoordinator:
             # 1. Join any in-flight preflight worker BEFORE touching gate_w or slot.
             if inflight_preflight_future is not None:
                 try:
-                    pf_agy_shas, pf_root_id, pf_dst_existed = await asyncio.shield(
-                        inflight_preflight_future
-                    )
-                    if not agy_baseline_shas and pf_agy_shas:
-                        agy_baseline_shas = pf_agy_shas
-                    if agy_root_dev_ino is None and pf_root_id is not None:
-                        agy_root_dev_ino = pf_root_id
-                    if agy_dst_existed is None:
-                        agy_dst_existed = pf_dst_existed
+                    await asyncio.shield(inflight_preflight_future)
                 except Exception as pf_exc:
                     if outcome_status not in ("cancelled",) and not outcome_error:
                         outcome_status = "failed"
@@ -1523,38 +1497,14 @@ class AttemptCoordinator:
                     except Exception:
                         pass
 
-            # 4. Two-phase agy *.md sync-back iff cli_succeeded == True and drain_verified.
-            if (
-                drain_verified
-                and cli_succeeded
-                and state.provider == "agy"
-                and state.action == "apply"
-                and launch is not None
-                and launch.agy_workspace is not None
-                and turn_llm_dir is not None
-            ):
-                try:
-                    await asyncio.to_thread(
-                        sync_agy_workspace_markdown_to_llm_dir,
-                        launch.agy_workspace,
-                        turn_llm_dir,
-                        agy_baseline_shas,
-                        expected_dst_dev_ino=agy_root_dev_ino,
-                        dst_existed_at_start=agy_dst_existed,
-                    )
-                except Exception as sync_exc:
-                    outcome_status = "failed"
-                    outcome_error = str(sync_exc)
-                    outcome_markdown = None
-
-            # 5. CommonMark AST [proposal] stripping on completed turns.
+            # 4. CommonMark AST [proposal] stripping on completed turns.
             has_proposal = False
             if outcome_status == "completed":
                 outcome_markdown, has_proposal = parse_and_strip_proposal(
                     outcome_markdown or ""
                 )
 
-            # 6. Supervised, fenced receipt commit + slot release + done_event.
+            # 5. Supervised, fenced receipt commit + slot release + done_event.
             # If subreaper descendant drain could NOT be verified on this boot (e.g. abnormal
             # SIGKILL of assistant_gate while an out-of-pgid grandchild may still run), fail
             # closed: retain active_attempt without setting done_event.
