@@ -5,10 +5,12 @@ import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -28,19 +30,32 @@ private val BarlowCondensed = FontFamily(
  * Inter, the prose face — five instances cut from two variable files.
  *
  * Both files carry `wght` (100–900) and `opsz` (14–32). Each entry below is a
- * `wght` instance: Compose derives the variation setting from the entry's
- * [FontWeight], so these are five real weights rather than five references to
- * one default cut. `opsz` is deliberately left alone at its default of 14 —
- * Inter's "Text" optical size, drawn for exactly the 12.5–14.5sp range the
- * Inter roles live in.
+ * `wght` instance, and [interCut] states the axis value itself: a plain
+ * `Font(resId, weight)` call resolves to the overload that passes no variation
+ * settings, which draws every entry at the file's default cut (400). `opsz`
+ * is deliberately left alone at its default of 14, Inter's "Text" optical
+ * size, which suits the small sizes every Inter role is set at.
  */
 private val Inter = FontFamily(
-    Font(R.font.inter_variable, FontWeight.Normal),
-    Font(R.font.inter_variable, FontWeight.Medium),
-    Font(R.font.inter_variable, FontWeight.SemiBold),
-    Font(R.font.inter_italic_variable, FontWeight.Normal, FontStyle.Italic),
-    Font(R.font.inter_italic_variable, FontWeight.Medium, FontStyle.Italic),
+    interCut(R.font.inter_variable, FontWeight.Normal),
+    interCut(R.font.inter_variable, FontWeight.Medium),
+    interCut(R.font.inter_variable, FontWeight.SemiBold),
+    interCut(R.font.inter_italic_variable, FontWeight.Normal, FontStyle.Italic),
+    interCut(R.font.inter_italic_variable, FontWeight.Medium, FontStyle.Italic),
 )
+
+/**
+ * One `wght` instance of an Inter variable file, with the axis set explicitly.
+ * The overload that takes variation settings is still experimental in Compose.
+ */
+@OptIn(ExperimentalTextApi::class)
+private fun interCut(resId: Int, weight: FontWeight, style: FontStyle = FontStyle.Normal): Font =
+    Font(
+        resId = resId,
+        weight = weight,
+        style = style,
+        variationSettings = FontVariation.Settings(FontVariation.weight(weight.weight)),
+    )
 
 /**
  * IBM Plex Mono — every numeral in the app.
