@@ -98,6 +98,7 @@ from .assistant_gate import (
     unlink_gate_drained_receipt,
     verify_gate_drained_receipt,
 )
+from .assistant_models import discover_models
 from .background import spawn
 from .db import DbAccessor, get_utc_now, immediate_transaction
 
@@ -247,11 +248,15 @@ def _snapshot_fingerprint(
     )
 
 
-def _resolve_provider_and_model(
-    cfg: AssistantRuntimeConfig,
-    provider_id: str | None,
-    requested_model: str | None,
-) -> tuple[str, Path, str | None]:
+async def _load_config_with_discovered_models() -> AssistantRuntimeConfig:
+    """Config whose model lists include what the Codex and agy CLIs report (create, fork, config)."""
+    discovered = await discover_models()
+    return await asyncio.to_thread(load_assistant_config, discovered=discovered)
+
+
+def _resolve_available_provider(
+    cfg: AssistantRuntimeConfig, provider_id: str | None
+) -> tuple[str, Path]:
     pid = (provider_id or cfg.default_provider).strip()
     if pid not in SUPPORTED_PROVIDERS or pid not in cfg.providers:
         raise AssistantDomainError(422, "validation_error", f"Unsupported provider: {pid!r}")
@@ -260,7 +265,24 @@ def _resolve_provider_and_model(
         raise AssistantDomainError(
             422, "validation_error", f"Provider '{pid}' CLI binary is not available on server."
         )
+    return pid, pcfg.binary_path
 
+
+def _resolve_thread_provider(
+    cfg: AssistantRuntimeConfig, provider: str, stored_model: str | None
+) -> tuple[str, Path, str | None]:
+    """A later turn or retry runs the thread's stored model as is, with no list check."""
+    pid, binary_path = _resolve_available_provider(cfg, provider)
+    return pid, binary_path, stored_model
+
+
+def _resolve_provider_and_model(
+    cfg: AssistantRuntimeConfig,
+    provider_id: str | None,
+    requested_model: str | None,
+) -> tuple[str, Path, str | None]:
+    pid, binary_path = _resolve_available_provider(cfg, provider_id)
+    pcfg = cfg.providers[pid]
     if requested_model is not None and requested_model.strip():
         model = requested_model.strip()
         if pcfg.models and model not in pcfg.models:
@@ -271,7 +293,7 @@ def _resolve_provider_and_model(
             )
     else:
         model = pcfg.default_model
-    return pid, pcfg.binary_path, model
+    return pid, binary_path, model
 
 
 # ==================== AttemptCoordinator & Runner ====================
@@ -1756,7 +1778,7 @@ def create_router(
     @router.get("/config")
     async def api_get_config():
         try:
-            cfg = await asyncio.to_thread(load_assistant_config)
+            cfg = await _load_config_with_discovered_models()
         except AssistantConfigError as exc:
             return _domain_response(
                 AssistantDomainError(422, "validation_error", str(exc))
@@ -1844,7 +1866,7 @@ def create_router(
 
             try:
                 try:
-                    cfg = await asyncio.to_thread(load_assistant_config)
+                    cfg = await _load_config_with_discovered_models()
                 except AssistantConfigError as exc:
                     raise AssistantDomainError(422, "validation_error", str(exc)) from exc
 
@@ -2399,7 +2421,7 @@ def create_router(
                     )
                 _check_proposal_id_bounds(req.proposal_message_id)
                 try:
-                    cfg = await asyncio.to_thread(load_assistant_config)
+                    cfg = await _load_config_with_discovered_models()
                 except AssistantConfigError as exc:
                     raise AssistantDomainError(422, "validation_error", str(exc)) from exc
                 if fork_action == "message" and not (req.message and req.message.strip()):
@@ -2657,7 +2679,7 @@ def _prepare_followup_from_rows(
     if t_row is None:
         raise AssistantDomainError(404, "thread_not_found", "Thread not found.")
 
-    resolved_pid, binary_path, resolved_model = _resolve_provider_and_model(
+    resolved_pid, binary_path, resolved_model = _resolve_thread_provider(
         cfg, str(t_row["provider"]), t_row["model"]
     )
     provider_sid = t_row["provider_session_id"]
@@ -2751,7 +2773,7 @@ def _prepare_retry_from_rows(
     if t_row is None:
         raise AssistantDomainError(404, "thread_not_found", "Thread not found.")
 
-    resolved_pid, binary_path, resolved_model = _resolve_provider_and_model(
+    resolved_pid, binary_path, resolved_model = _resolve_thread_provider(
         cfg, str(t_row["provider"]), t_row["model"]
     )
     latest_asst = next((m for m in reversed(m_rows) if m["role"] == "assistant"), None)

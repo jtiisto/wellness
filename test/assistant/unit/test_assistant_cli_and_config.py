@@ -122,8 +122,10 @@ class TestAssistantConfigAndStarters:
         assert cfg.turn_timeout_sec == 360
         assert cfg.external_mcp_servers == {}
         assert tuple(cfg.providers.keys()) == ("agy", "claude", "codex")
-        assert cfg.providers["agy"].default_model == "gemini-4-carbon-high"
-        assert cfg.providers["claude"].default_model == "sonnet"
+        assert cfg.providers["agy"].default_model == "gemini-4-carbon-medium"
+        assert cfg.providers["agy"].models == ("gemini-4-carbon-medium",)
+        assert cfg.providers["claude"].default_model == "fable"
+        assert cfg.providers["claude"].models == ("fable", "opus", "sonnet")
         assert cfg.providers["codex"].default_model is None
         assert cfg.providers["codex"].models == ()
         assert [s["id"] for s in cfg.starters] == [s["id"] for s in BUILTIN_STARTERS]
@@ -275,6 +277,14 @@ class TestAssistantConfigAndStarters:
         assert resolve_provider_binary("agy") is None
         assert resolve_provider_binary("unknown_cli") is None
 
+    def test_relative_env_binary_is_made_absolute_against_cwd(self, tmp_path, monkeypatch):
+        _make_executable(tmp_path / "bin" / "codex")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("ASSISTANT_CODEX_BIN", "bin/codex")
+        resolved = resolve_provider_binary("codex")
+        assert resolved == tmp_path / "bin" / "codex"
+        assert resolved.is_absolute()
+
     @pytest.mark.parametrize(
         ("payload", "err_match"),
         [
@@ -349,7 +359,7 @@ class TestAssistantConfigAndStarters:
         wire_cfg = serialize_config_for_wire(cfg)
         _assert_no_nulls(wire_cfg)
         by_id = {p["id"]: p for p in wire_cfg["providers"]}
-        assert by_id["agy"]["default_model"] == "gemini-4-carbon-high"
+        assert by_id["agy"]["default_model"] == "gemini-4-carbon-medium"
         assert "default_model" not in by_id["codex"]
 
         wire_starters = serialize_starters_for_wire(cfg)

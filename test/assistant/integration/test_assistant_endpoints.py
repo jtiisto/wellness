@@ -648,7 +648,7 @@ class TestReadOnlyDiscoveryAndDisabledModule:
                     by_id = {p["id"]: p for p in cfg["providers"]}
                     assert set(by_id) == {"agy", "claude", "codex"}
                     assert by_id["agy"]["available"] is True
-                    assert by_id["agy"]["default_model"] == "gemini-4-carbon-high"
+                    assert by_id["agy"]["default_model"] == "gemini-4-carbon-medium"
                     assert by_id["claude"]["available"] is True
                     assert by_id["codex"]["available"] is False
                     assert "default_model" not in by_id["codex"]
@@ -2282,3 +2282,174 @@ class TestRetryForkAndStopPrecedence:
                     await coord.shutdown()
 
         _run_async(_scenario())
+
+
+# ==================== Model lists (ARCHITECTURE "Model lists") ====================
+
+
+_SYNTHETIC_CODEX_LISTING = json.dumps(
+    {
+        "models": [
+            {"slug": "gpt-synthetic-b", "visibility": "list", "priority": 2},
+            {"slug": "gpt-synthetic-hidden", "visibility": "hide", "priority": 0},
+            {"slug": "gpt-synthetic-a", "visibility": "list", "priority": 1},
+        ]
+    }
+)
+
+
+def _argv_model(invocation: dict[str, Any], flag: str) -> str | None:
+    argv = invocation["argv"]
+    return argv[argv.index(flag) + 1] if flag in argv else None
+
+
+class TestModelLists:
+    def test_discovered_list_gates_create_and_fork(
+        self, test_app, cli_harness: FakeCliHarness, llm_workspace: Path, monkeypatch
+    ):
+        from modules import assistant_models
+
+        async def _listing(binary, args, env):
+            return _SYNTHETIC_CODEX_LISTING if Path(binary).name == "fake_codex" else None
+
+        monkeypatch.setattr(assistant_models, "run_listing", _listing)
+        cli_harness.enqueue(
+            {"session_id": "codex-models-src", "response": "Reviewed 2030-01-20."},
+            {"session_id": "codex-models-fork", "response": "Forked review of 2030-01-20."},
+        )
+
+        async def _scenario():
+            coord = _extract_coordinator(test_app)
+            try:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=test_app),
+                    base_url="http://testserver",
+                ) as ac:
+                    cfg = (await ac.get("/api/assistant/config")).json()
+                    by_id = {p["id"]: p for p in cfg["providers"]}
+                    assert by_id["codex"]["models"] == ["gpt-synthetic-a", "gpt-synthetic-b"]
+                    assert by_id["codex"]["default_model"] == "gpt-synthetic-a"
+                    # agy's listing failed: built-in fallback.
+                    assert by_id["agy"]["models"] == ["gemini-4-carbon-medium"]
+
+                    r_bad = await ac.post(
+                        "/api/assistant/threads",
+                        json={"provider": "codex", "model": "gpt-synthetic-hidden", "message": "Hi"},
+                    )
+                    assert r_bad.status_code == 422
+                    assert r_bad.json()["error_code"] == "validation_error"
+
+                    r_ok = await ac.post(
+                        "/api/assistant/threads",
+                        json={
+                            "provider": "codex",
+                            "model": "gpt-synthetic-b",
+                            "message": "Review 2030-01-20",
+                        },
+                    )
+                    assert r_ok.status_code == 201, r_ok.text
+                    tid = r_ok.json()["thread_id"]
+                    settled = await _wait_until_attempt_terminal(ac, r_ok.json()["attempt_id"])
+                    assert settled["status"] == "completed"
+
+                    f_bad = await ac.post(
+                        f"/api/assistant/threads/{tid}/fork",
+                        json={
+                            "provider": "codex",
+                            "model": "gpt-synthetic-unlisted",
+                            "action": "message",
+                            "message": "Fork it",
+                        },
+                    )
+                    assert f_bad.status_code == 422
+                    assert f_bad.json()["error_code"] == "validation_error"
+
+                    f_ok = await ac.post(
+                        f"/api/assistant/threads/{tid}/fork",
+                        json={
+                            "provider": "codex",
+                            "model": "gpt-synthetic-a",
+                            "action": "message",
+                            "message": "Fork it",
+                        },
+                    )
+                    assert f_ok.status_code == 201, f_ok.text
+                    f_settled = await _wait_until_attempt_terminal(ac, f_ok.json()["attempt_id"])
+                    assert f_settled["status"] == "completed"
+            finally:
+                if coord is not None:
+                    await coord.shutdown()
+
+        _run_async(_scenario())
+
+        invs = cli_harness.invocations()
+        assert [_argv_model(i, "-m") for i in invs] == ["gpt-synthetic-b", "gpt-synthetic-a"]
+
+    def test_thread_keeps_working_after_its_model_leaves_the_list(
+        self, test_app, cli_harness: FakeCliHarness, llm_workspace: Path, tmp_path, monkeypatch
+    ):
+        cli_harness.enqueue(
+            {"session_id": "claude-models-sid", "response": "Checked 2030-01-20."},
+            {"fail_mode": "error_frame", "error_message": "Synthetic follow-up failure"},
+            {"response": "Checked 2030-01-21 on retry."},
+        )
+
+        async def _scenario():
+            coord = _extract_coordinator(test_app)
+            try:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=test_app),
+                    base_url="http://testserver",
+                ) as ac:
+                    r1 = await ac.post(
+                        "/api/assistant/threads",
+                        json={"provider": "claude", "model": "sonnet", "message": "Check 2030-01-20"},
+                    )
+                    assert r1.status_code == 201, r1.text
+                    tid = r1.json()["thread_id"]
+                    await _wait_until_attempt_terminal(ac, r1.json()["attempt_id"])
+
+                    # The owner pins a list without the thread's model.
+                    cfg_file = tmp_path / "pinned-assistant.json"
+                    cfg_file.write_text(
+                        json.dumps({"providers": {"claude": {"models": ["opus"]}}}),
+                        encoding="utf-8",
+                    )
+                    monkeypatch.setenv("ASSISTANT_CONFIG_PATH", str(cfg_file))
+
+                    r2 = await ac.post(
+                        f"/api/assistant/threads/{tid}/messages",
+                        json={"action": "message", "message": "And 2030-01-21?"},
+                    )
+                    assert r2.status_code == 201, r2.text
+                    failed = await _wait_until_attempt_terminal(ac, r2.json()["attempt_id"])
+                    assert failed["status"] == "failed"
+
+                    r3 = await ac.post(
+                        f"/api/assistant/threads/{tid}/retry",
+                        json={"expected_attempt_id": r2.json()["attempt_id"]},
+                    )
+                    assert r3.status_code == 201, r3.text
+                    done = await _wait_until_attempt_terminal(ac, r3.json()["attempt_id"])
+                    assert done["status"] == "completed"
+
+                    # A fork still checks the list.
+                    f_bad = await ac.post(
+                        f"/api/assistant/threads/{tid}/fork",
+                        json={
+                            "provider": "claude",
+                            "model": "sonnet",
+                            "action": "message",
+                            "message": "Fork it",
+                        },
+                    )
+                    assert f_bad.status_code == 422
+                    assert f_bad.json()["error_code"] == "validation_error"
+            finally:
+                if coord is not None:
+                    await coord.shutdown()
+
+        _run_async(_scenario())
+
+        invs = cli_harness.invocations()
+        assert [_argv_model(i, "--model") for i in invs] == ["sonnet", "sonnet", "sonnet"]

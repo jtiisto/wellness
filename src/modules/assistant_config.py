@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,17 +30,13 @@ DEFAULT_TURN_TIMEOUT_SEC = 360
 _DEFAULT_PROVIDER_SPECS: dict[str, dict[str, Any]] = {
     "agy": {
         "label": "Antigravity",
-        "default_model": "gemini-4-carbon-high",
-        "models": [
-            "gemini-4-carbon-high",
-            "gemini-4-carbon-medium",
-            "gemini-4-neon-high",
-        ],
+        "default_model": "gemini-4-carbon-medium",
+        "models": ["gemini-4-carbon-medium"],
     },
     "claude": {
         "label": "Claude",
-        "default_model": "sonnet",
-        "models": ["sonnet", "opus"],
+        "default_model": "fable",
+        "models": ["fable", "opus", "sonnet"],
     },
     "codex": {
         "label": "Codex",
@@ -102,7 +99,7 @@ def resolve_provider_binary(provider_id: str) -> Path | None:
         raw = os.environ[env_key].strip()
         if not raw:
             return None
-        candidate = Path(raw)
+        candidate = Path(raw).absolute()  # listings and turns run from another cwd
         return candidate if (candidate.is_file() and os.access(candidate, os.X_OK)) else None
 
     found = shutil.which(provider_id)
@@ -227,8 +224,15 @@ def _validate_custom_starters(raw: Any) -> list[dict[str, Any]]:
     return validated
 
 
-def load_assistant_config(config_path: Path | None = None) -> AssistantRuntimeConfig:
-    """Load and validate runtime Assistant config (using built-in defaults if absent)."""
+def load_assistant_config(
+    config_path: Path | None = None,
+    discovered: Mapping[str, Sequence[str]] | None = None,
+) -> AssistantRuntimeConfig:
+    """Load and validate runtime Assistant config (using built-in defaults if absent).
+
+    A provider's model list is `providers.<id>.models` when present (a pin), else
+    the non-empty `discovered[<id>]` list its CLI reported, else the built-in one.
+    """
     path = config_path if config_path is not None else get_assistant_config_path()
     raw_data: dict[str, Any] = {}
     if path.exists():
@@ -273,12 +277,17 @@ def load_assistant_config(config_path: Path | None = None) -> AssistantRuntimeCo
         if not isinstance(label, str) or not label.strip():
             raise AssistantConfigError(f"providers.{pid}.label must be a non-empty string")
 
-        models_raw = override.get("models", base["models"])
-        if not isinstance(models_raw, list) or not all(
-            isinstance(m, str) and m.strip() for m in models_raw
-        ):
-            raise AssistantConfigError(f"providers.{pid}.models must be a list of non-empty strings")
-        models = tuple(m.strip() for m in models_raw)
+        if "models" in override:
+            models_raw = override["models"]
+            if not isinstance(models_raw, list) or not all(
+                isinstance(m, str) and m.strip() for m in models_raw
+            ):
+                raise AssistantConfigError(
+                    f"providers.{pid}.models must be a list of non-empty strings"
+                )
+            models = tuple(m.strip() for m in models_raw)
+        else:
+            models = tuple((discovered or {}).get(pid) or base["models"])
 
         if "default_model" in override:
             def_model = override["default_model"]

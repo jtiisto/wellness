@@ -126,6 +126,16 @@ def isolate_assistant_env(request, tmp_path_factory, monkeypatch):
     monkeypatch.setenv("ASSISTANT_CLAUDE_BIN", str(iso_dir / "no-such-claude"))
     monkeypatch.setenv("ASSISTANT_CODEX_BIN", str(iso_dir / "no-such-codex"))
 
+    # No test may start a real CLI model listing: the runner reports failure
+    # unless a test restores it deliberately (against a fake script).
+    from modules import assistant_models
+
+    async def _no_listing(binary, args, env):
+        return None
+
+    assistant_models.reset_cache()
+    monkeypatch.setattr(assistant_models, "run_listing", _no_listing)
+
 
 @pytest.fixture(scope="function")
 def test_app(tmp_path, tmp_journal_db, tmp_coach_db, tmp_analysis_db, tmp_hr_db,

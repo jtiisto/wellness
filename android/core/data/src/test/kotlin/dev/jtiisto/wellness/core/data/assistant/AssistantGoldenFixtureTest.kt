@@ -291,13 +291,11 @@ class AssistantGoldenFixtureTest {
         assertEquals("agy", configDto.providers[0].id)
         assertEquals("Antigravity", configDto.providers[0].label)
         assertTrue(configDto.providers[0].available)
-        assertEquals("gemini-4-carbon-high", configDto.providers[0].defaultModel)
-        assertEquals(
-            listOf("gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-neon-high"),
-            configDto.providers[0].models,
-        )
+        assertEquals("gemini-4-carbon-medium", configDto.providers[0].defaultModel)
+        assertEquals(listOf("gemini-4-carbon-medium"), configDto.providers[0].models)
         assertEquals("claude", configDto.providers[1].id)
-        assertEquals("sonnet", configDto.providers[1].defaultModel)
+        assertEquals("fable", configDto.providers[1].defaultModel)
+        assertEquals(listOf("fable", "opus", "sonnet"), configDto.providers[1].models)
         assertEquals("codex", configDto.providers[2].id)
         assertFalse(configDto.providers[2].available)
         assertNull(configDto.providers[2].defaultModel)

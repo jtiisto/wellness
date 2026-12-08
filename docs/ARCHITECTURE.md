@@ -2196,20 +2196,60 @@ overrides live outside the repository in `$XDG_CONFIG_HOME/wellness/assistant.js
   "external_mcp_servers": {},
   "providers": {
     "agy": {
-      "default_model": "gemini-4-carbon-high",
-      "models": ["gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-neon-high"]
+      "default_model": "gemini-4-carbon-medium"
     },
     "claude": {
-      "default_model": "sonnet",
-      "models": ["sonnet", "opus"]
+      "default_model": "fable",
+      "models": ["fable", "opus", "sonnet"]
     },
-    "codex": {
-      "models": []
-    }
+    "codex": {}
   },
   "starters": []
 }
 ```
+
+**Model lists.** Each provider's list is the first of these that exists:
+
+1. `providers.<id>.models` in `assistant.json`. Writing it pins the list.
+2. The list the CLI reports (`src/modules/assistant_models.py`), for Codex and
+   agy only:
+   - Codex: `codex debug models` prints JSON `{"models": [...]}`. The list is
+     the `slug` of every entry with `visibility == "list"`, ordered by
+     `priority`.
+   - agy: `agy models` prints one `id<TAB>label` line per model. The list is
+     every id that starts with `gemini-` and ends in `-medium`, in the CLI's
+     order (owner, 2026-12-08: Gemini family only, medium effort only; the
+     Anthropic models agy also serves are left out).
+3. The built-in fallback: Claude `fable`, `opus`, `sonnet`; agy
+   `gemini-4-carbon-medium`; Codex none. An empty list means the provider
+   accepts any model name and a thread with no model runs the CLI's own
+   default.
+
+The default model is `providers.<id>.default_model` when set, and is put at the
+head of a non-empty list that lacks it (an empty list stays empty). Otherwise
+it is the built-in default (`fable`, `gemini-4-carbon-medium`) when the list
+has it, else the list's first entry, and none when the list is empty. An
+explicit `"default_model": null` means no default.
+
+A listing runs the provider's resolved binary with the server's environment
+(`HOME` from `ASSISTANT_AGY_SOURCE_HOME` for agy when that is set), stdin
+closed, in `/`, and is killed with its process group after 10 seconds or when
+the request waiting on it is cancelled. Reported ids are trimmed and
+de-duplicated, and an id that is empty, starts with `-` or contains whitespace
+or a non-printable character is dropped. A good list is kept in memory for 10
+minutes per provider, counted from the end of the listing. A listing that
+fails (non-zero exit, timeout, unparsable output, any unexpected error, or no
+entry left after the filter) never fails the request: it keeps the last good
+list and is tried again no sooner than 60 seconds later. Both listings run
+concurrently, and concurrent requests share one run. Both run whether or not
+`assistant.json` pins a list; the pin only decides which list is used.
+
+`GET /config`, `POST /threads` and `POST /threads/{id}/fork` use the lists as
+above, and a requested model outside a non-empty list is `422
+validation_error`. A later turn or a retry of an existing thread runs the
+thread's stored provider and model with no list check, so a thread keeps
+working after its model leaves the list. The provider's binary must still be
+there.
 
 `GET /config` defines `available` as binary existence (`shutil.which` / fallback
 path); workspace/auth/MCP errors surface as normal turn failures rather than

@@ -7,21 +7,20 @@
       "label": "Antigravity",
       "available": true,
       "models": [
-        "gemini-4-carbon-high",
-        "gemini-4-carbon-medium",
-        "gemini-4-neon-high"
+        "gemini-4-carbon-medium"
       ],
-      "default_model": "gemini-4-carbon-high"
+      "default_model": "gemini-4-carbon-medium"
     },
     {
       "id": "claude",
       "label": "Claude",
       "available": true,
       "models": [
-        "sonnet",
-        "opus"
+        "fable",
+        "opus",
+        "sonnet"
       ],
-      "default_model": "sonnet"
+      "default_model": "fable"
     },
     {
       "id": "codex",
