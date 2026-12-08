@@ -1767,7 +1767,7 @@ class AssistantStore(
                     val resolvedAttemptId = resp.attemptId.ifBlank { attemptId }
                     registerAcceptedAttempt(threadId, resolvedAttemptId)
                     if (TurnStatus.fromWire(resp.status).isTerminal) {
-                        noteTerminalAttemptSideEffects(resolvedAttemptId, resp.coachMutated)
+                        noteTerminalAttemptSideEffects(resolvedAttemptId)
                     }
                     reconcileAttemptById(resolvedAttemptId)
 
@@ -2354,7 +2354,7 @@ class AssistantStore(
         val isTerminal = TurnStatus.fromWire(cleanSnapshot.status).isTerminal
         val latestAssistant = cleanSnapshot.messages.lastOrNull { it.role == "assistant" }
         if (isTerminal && latestAssistant != null && latestAssistant.attemptId.isNotBlank()) {
-            noteTerminalAttemptSideEffects(latestAssistant.attemptId, latestAssistant.coachMutated)
+            noteTerminalAttemptSideEffects(latestAssistant.attemptId)
         }
 
         if (clearPollIfMatchesTuple) {
@@ -2449,7 +2449,7 @@ class AssistantStore(
         val committedRev = bumpRevision(threadId)
         val latestAssistant = cleanSnapshot.messages.lastOrNull { it.role == "assistant" }
         if (latestAssistant != null && latestAssistant.attemptId.isNotBlank()) {
-            noteTerminalAttemptSideEffects(latestAssistant.attemptId, latestAssistant.coachMutated)
+            noteTerminalAttemptSideEffects(latestAssistant.attemptId)
         }
         val queuedLocalAdmission = pendingLocalAdmissionByThread.remove(threadId)
         _state.update { cur ->
@@ -2783,7 +2783,7 @@ class AssistantStore(
         }
 
         if (TurnStatus.fromWire(receipt.status).isTerminal) {
-            val newlyTerminal = noteTerminalAttemptSideEffects(receipt.attemptId, receipt.coachMutated)
+            val newlyTerminal = noteTerminalAttemptSideEffects(receipt.attemptId)
             if (newlyTerminal) {
                 bumpRevision(receipt.threadId)
                 return ReconcileResult(bumpedThreadId = receipt.threadId, revDelta = 1L)
@@ -2792,12 +2792,17 @@ class AssistantStore(
         return ReconcileResult(null, 0L)
     }
 
-    private fun noteTerminalAttemptSideEffects(attemptId: String, coachMutated: Boolean): Boolean {
+    /**
+     * Records [attemptId] as terminal-observed and requests exactly one Coach sync per
+     * attempt (`syncedAttemptIds`), whatever the turn's action or outcome: the server no
+     * longer reports whether a turn changed the plan. Returns `true` the first time the
+     * attempt is seen terminal.
+     */
+    private fun noteTerminalAttemptSideEffects(attemptId: String): Boolean {
         if (attemptId.isBlank()) return false
         val newlyTerminal = terminalObservedAttemptIds.add(attemptId)
-        if (coachMutated && syncedAttemptIds.add(attemptId)) {
+        if (syncedAttemptIds.add(attemptId)) {
             requestCoachSync()
-            events.post(AssistantEvent.CoachPlanUpdated)
         }
         return newlyTerminal
     }

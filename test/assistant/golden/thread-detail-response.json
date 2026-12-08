@@ -5,7 +5,6 @@
   "status": "running",
   "resumable": true,
   "proposal_open": true,
-  "coach_mutated": false,
   "created_at": "2030-01-15T18:30:00.123456Z",
   "updated_at": "2030-01-15T18:40:00.123456Z",
   "model": "gemini-4-carbon-high",
@@ -20,7 +19,6 @@
       "attempt_id": "",
       "attempt_num": 1,
       "status": "completed",
-      "coach_mutated": false,
       "created_at": "2030-01-15T18:30:00.123456Z",
       "started_at": "2030-01-15T18:30:00.123456Z",
       "completed_at": "2030-01-15T18:30:00.123456Z"
@@ -34,7 +32,6 @@
       "attempt_id": "22222222-3333-4444-8555-666666666660",
       "attempt_num": 1,
       "status": "completed",
-      "coach_mutated": false,
       "created_at": "2030-01-15T18:30:00.123456Z",
       "started_at": "2030-01-15T18:30:00.123456Z",
       "response_markdown": "[ok] `2030-01-16` strength session has no plan-linked logs and `2030-01-18` is free.\n\nProposed change: move `2030-01-16` to `2030-01-18`.",
@@ -49,7 +46,6 @@
       "attempt_id": "",
       "attempt_num": 1,
       "status": "completed",
-      "coach_mutated": false,
       "created_at": "2030-01-15T18:32:00.123456Z",
       "started_at": "2030-01-15T18:32:00.123456Z",
       "completed_at": "2030-01-15T18:32:00.123456Z"
@@ -63,7 +59,6 @@
       "attempt_id": "22222222-3333-4444-8555-666666666662",
       "attempt_num": 2,
       "status": "failed",
-      "coach_mutated": false,
       "created_at": "2030-01-15T18:32:00.123456Z",
       "started_at": "2030-01-15T18:32:10.123456Z",
       "error_message": "Assistant turn timed out after 360s",
@@ -78,7 +73,6 @@
       "attempt_id": "",
       "attempt_num": 1,
       "status": "completed",
-      "coach_mutated": false,
       "created_at": "2030-01-15T18:40:00.123456Z",
       "started_at": "2030-01-15T18:40:00.123456Z",
       "completed_at": "2030-01-15T18:40:00.123456Z"
@@ -92,7 +86,6 @@
       "attempt_id": "22222222-3333-4444-8555-666666666663",
       "attempt_num": 1,
       "status": "running",
-      "coach_mutated": false,
       "created_at": "2030-01-15T18:40:00.123456Z",
       "started_at": "2030-01-15T18:40:00.123456Z",
       "progress_step": "Running coach-localdb · get_workout_plan (2030-01-19)"

@@ -272,9 +272,9 @@ class TestM1CodexRound1Regressions:
                 """
                 INSERT INTO threads
                     (title, provider, model, provider_session_id, starter_id,
-                     forked_from_id, open_proposal_message_id, coach_mutated,
+                     forked_from_id, open_proposal_message_id,
                      created_at, updated_at)
-                VALUES ('Orphan', 'claude', NULL, NULL, NULL, NULL, NULL, 0,
+                VALUES ('Orphan', 'claude', NULL, NULL, NULL, NULL, NULL,
                         '2030-01-10T00:00:00.000000Z', '2030-01-10T00:00:00.000000Z')
                 """
             )
@@ -284,9 +284,9 @@ class TestM1CodexRound1Regressions:
                 INSERT INTO messages
                     (thread_id, ordinal, role, action, display_text, prompt_sent,
                      attempt_id, attempt_num, status, runner_pgid, runner_birth_id,
-                     runner_boot_id, coach_mutated, created_at, started_at)
+                     runner_boot_id, created_at, started_at)
                 VALUES (?, 1, 'assistant', 'message', '', 'p', 'att-orphan-m103', 1,
-                        'running', 999991, '12345', ?, 0,
+                        'running', 999991, '12345', ?,
                         '2020-01-01T00:00:00.000000Z', '2020-01-01T00:00:00.000000Z')
                 """,
                 (tid, prior_boot),
@@ -938,8 +938,8 @@ class TestM1CodexRound1Regressions:
                         conn.execute(
                             """
                             INSERT INTO attempt_receipts
-                                (attempt_id, thread_id, message_id, status, coach_mutated, completed_at)
-                            VALUES ('att-expired-8d', 999, 999, 'completed', 0, '2020-01-01T00:00:00.000000Z')
+                                (attempt_id, thread_id, message_id, status, completed_at)
+                            VALUES ('att-expired-8d', 999, 999, 'completed', '2020-01-01T00:00:00.000000Z')
                             """
                         )
                         conn.commit()

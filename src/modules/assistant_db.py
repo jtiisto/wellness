@@ -1,4 +1,4 @@
-"""SQLite schema, migrations, wire serializers, and Coach plan digest for Assistant.
+"""SQLite schema, migrations, and wire serializers for Assistant.
 
 All timestamps are formatted through `modules.db.get_utc_now()` /
 `modules.db.utc_days_ago()`, and all wire payloads
@@ -6,7 +6,6 @@ are assembled explicitly so absent optional fields are omitted rather than null.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -27,16 +26,6 @@ from .status_markers import normalize_status_markers
 
 DEDUP_RETENTION_DAYS = 1
 RECEIPT_RETENTION_DAYS = 7
-
-COACH_PLAN_TABLES: tuple[tuple[str, str], ...] = (
-    ("workout_sessions", "id"),
-    ("session_blocks", "id"),
-    ("planned_exercises", "id"),
-    ("checklist_items", "id"),
-    ("deleted_plans", "date"),
-)
-EMPTY_COACH_PLAN_DIGEST = "EMPTY_NO_PLAN_ROWS"
-
 
 def _sanitize_sqlite_text(value: str | None) -> str | None:
     """Replace unpaired UTF-16 surrogates so SQLite UTF-8 binding can never raise."""
@@ -169,8 +158,20 @@ def _migration_1_initial(cursor: sqlite3.Cursor) -> None:
     )
 
 
+def _migration_2_drop_coach_mutated(cursor: sqlite3.Cursor) -> None:
+    """Drop the `coach_mutated` column migration 1 created on three tables.
+
+    The Assistant no longer detects Coach plan changes (the Android client
+    requests a Coach sync per terminal attempt instead). No index or
+    constraint references the column, so `DROP COLUMN` (SQLite >= 3.35) applies.
+    """
+    for table in ("threads", "messages", "attempt_receipts"):
+        cursor.execute(f"ALTER TABLE {table} DROP COLUMN coach_mutated")
+
+
 MIGRATIONS = [
     (1, _migration_1_initial),
+    (2, _migration_2_drop_coach_mutated),
 ]
 
 
@@ -194,7 +195,6 @@ def serialize_thread_summary(row: sqlite3.Row | dict[str, Any], latest_status: s
         "status": str(latest_status),
         "resumable": row["provider_session_id"] is not None,
         "proposal_open": proposal_id is not None,
-        "coach_mutated": bool(row["coach_mutated"]),
         "created_at": str(row["created_at"]),
         "updated_at": str(row["updated_at"]),
     }
@@ -217,7 +217,6 @@ def serialize_message(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
         "attempt_id": str(row["attempt_id"]),
         "attempt_num": int(row["attempt_num"]),
         "status": str(row["status"]),
-        "coach_mutated": bool(row["coach_mutated"]),
         "created_at": str(row["created_at"]),
         "started_at": str(row["started_at"]),
     }
@@ -342,12 +341,11 @@ def get_attempt_receipt_or_live(acc: DbAccessor, attempt_id: str) -> dict[str, A
                     "thread_id": int(rec["thread_id"]),
                     "message_id": int(rec["message_id"]),
                     "status": str(rec["status"]),
-                    "coach_mutated": bool(rec["coach_mutated"]),
                 }
 
             live = cur.execute(
                 """
-                SELECT id, thread_id, attempt_id, status, coach_mutated
+                SELECT id, thread_id, attempt_id, status
                   FROM messages
                  WHERE role = 'assistant' AND attempt_id = ?
                  ORDER BY id DESC
@@ -361,7 +359,6 @@ def get_attempt_receipt_or_live(acc: DbAccessor, attempt_id: str) -> dict[str, A
                     "thread_id": int(live["thread_id"]),
                     "message_id": int(live["id"]),
                     "status": str(live["status"]),
-                    "coach_mutated": bool(live["coach_mutated"]),
                 }
             return None
 
@@ -532,14 +529,12 @@ def settle_attempt_tx(
     response_markdown: str | None,
     has_proposal: bool,
     provider_session_id: str | None,
-    coach_mutated: bool,
     error_message: str | None,
     cli_metadata: dict[str, Any] | None,
     turn_clock: str | None = None,
 ) -> dict[str, Any]:
     """Atomically commit terminal `messages`, `attempt_receipts`, and `threads` updates."""
     now = get_utc_now()
-    coach_int = 1 if coach_mutated else 0
     safe_md = _sanitize_sqlite_text(response_markdown)
     safe_err = _sanitize_sqlite_text(error_message)
     safe_sid = _sanitize_sqlite_text(provider_session_id)
@@ -560,10 +555,10 @@ def settle_attempt_tx(
             cur.execute(
                 """
                 INSERT OR REPLACE INTO attempt_receipts
-                    (attempt_id, thread_id, message_id, status, coach_mutated, completed_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (attempt_id, thread_id, message_id, status, completed_at)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (attempt_id, thread_id, message_id, status, coach_int, now),
+                (attempt_id, thread_id, message_id, status, now),
             )
 
             cur.execute(
@@ -572,7 +567,6 @@ def settle_attempt_tx(
                    SET status = ?,
                        response_markdown = ?,
                        progress_step = NULL,
-                       coach_mutated = ?,
                        error_message = ?,
                        cli_metadata = ?,
                        completed_at = ?
@@ -581,7 +575,6 @@ def settle_attempt_tx(
                 (
                     status,
                     safe_md,
-                    coach_int,
                     safe_err,
                     meta_json,
                     now,
@@ -592,7 +585,6 @@ def settle_attempt_tx(
 
             t_row = cur.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone()
             if t_row is not None:
-                sticky_mutated = 1 if (t_row["coach_mutated"] or coach_mutated) else 0
                 new_sid = t_row["provider_session_id"]
                 if (
                     status == "completed"
@@ -614,17 +606,15 @@ def settle_attempt_tx(
                     UPDATE threads
                        SET provider_session_id = ?,
                            open_proposal_message_id = ?,
-                           coach_mutated = ?,
                            updated_at = ?
                      WHERE id = ?
                     """,
-                    (new_sid, new_proposal_id, sticky_mutated, now, thread_id),
+                    (new_sid, new_proposal_id, now, thread_id),
                 )
 
     return {
         "status": status,
         "attempt_id": attempt_id,
-        "coach_mutated": bool(coach_mutated),
     }
 
 
@@ -665,7 +655,6 @@ def settle_orphan_in_db(
                     return False, {
                         "status": str(rec["status"]),
                         "attempt_id": str(rec["attempt_id"]),
-                        "coach_mutated": bool(rec["coach_mutated"]),
                     }
                 return False, None
 
@@ -674,7 +663,6 @@ def settle_orphan_in_db(
 
             thread_id = int(m_row["thread_id"])
             action = str(m_row["action"])
-            coach_int = 1 if action == "apply" else 0
             err = _sanitize_sqlite_text(error_message) if terminal_status == "failed" else None
 
             cur.execute(
@@ -682,39 +670,35 @@ def settle_orphan_in_db(
                 UPDATE messages
                    SET status = ?,
                        progress_step = NULL,
-                       coach_mutated = ?,
                        error_message = ?,
                        completed_at = ?
                  WHERE id = ? AND attempt_id = ?
                 """,
-                (terminal_status, coach_int, err, now, message_id, expected_attempt_id),
+                (terminal_status, err, now, message_id, expected_attempt_id),
             )
             cur.execute(
                 """
                 INSERT OR REPLACE INTO attempt_receipts
-                    (attempt_id, thread_id, message_id, status, coach_mutated, completed_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                    (attempt_id, thread_id, message_id, status, completed_at)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (expected_attempt_id, thread_id, message_id, terminal_status, coach_int, now),
+                (expected_attempt_id, thread_id, message_id, terminal_status, now),
             )
             t_row = cur.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone()
             if t_row is not None:
-                sticky = 1 if (t_row["coach_mutated"] or coach_int) else 0
                 open_prop = t_row["open_proposal_message_id"] if action == "message" else None
                 cur.execute(
                     """
                     UPDATE threads
-                       SET coach_mutated = ?,
-                           open_proposal_message_id = ?,
+                       SET open_proposal_message_id = ?,
                            updated_at = ?
                      WHERE id = ?
                     """,
-                    (sticky, open_prop, now, thread_id),
+                    (open_prop, now, thread_id),
                 )
             return True, {
                 "status": terminal_status,
                 "attempt_id": expected_attempt_id,
-                "coach_mutated": bool(coach_int),
             }
 
 
@@ -741,7 +725,6 @@ def stop_fast_read(
                 return "settled", {
                     "status": str(rec["status"]),
                     "attempt_id": str(rec["attempt_id"]),
-                    "coach_mutated": bool(rec["coach_mutated"]),
                 }
 
             t_row = cur.execute("SELECT id FROM threads WHERE id = ?", (thread_id,)).fetchone()
@@ -768,7 +751,6 @@ def stop_fast_read(
                 return "settled", {
                     "status": str(latest["status"]),
                     "attempt_id": str(latest["attempt_id"]),
-                    "coach_mutated": bool(latest["coach_mutated"]),
                 }
             return "active_in_db", dict(latest)
 
@@ -836,70 +818,3 @@ def delete_thread_tx(
                 )
             cur.execute("DELETE FROM threads WHERE id = ?", (thread_id,))
     return {"deleted": True}
-
-
-# ==================== 5-Table SHA-256 Coach Plan Digest ====================
-
-
-def _encode_cell_for_hash(value: Any) -> bytes:
-    if value is None:
-        return b"N;"
-    if isinstance(value, bool):
-        return b"B:1;" if value else b"B:0;"
-    if isinstance(value, int):
-        return f"I:{value};".encode("ascii")
-    if isinstance(value, float):
-        return f"F:{value!r};".encode("ascii")
-    if isinstance(value, bytes):
-        return f"Y:{len(value)}:".encode("ascii") + value + b";"
-    s = str(value).encode("utf-8")
-    return f"S:{len(s)}:".encode("ascii") + s + b";"
-
-
-def compute_coach_plan_digest(coach_db_path: Path) -> tuple[str, bool]:
-    """Compute read-only SHA-256 digest over the 5 Coach plan/tombstone tables.
-
-    Returns `(digest, ok)`.
-    - Missing `coach.db` or present DB with zero rows across all 5 plan tables
-      returns `(EMPTY_COACH_PLAN_DIGEST, True)` so `absent -> absent` and
-      `absent -> empty` compare unmutated while `absent -> present with rows`
-      compares mutated.
-    - Any SQLite/OS read error returns `("READ_ERROR", False)` so post-turn
-      comparisons bias conservatively to `coach_mutated = True`.
-    """
-    resolved = Path(coach_db_path)
-    if not resolved.exists():
-        return EMPTY_COACH_PLAN_DIGEST, True
-
-    ro_acc = DbAccessor(resolved, read_only=True)
-    hasher = hashlib.sha256()
-    total_rows = 0
-    try:
-        with ro_acc.get_db() as conn:
-            with read_transaction(conn) as cur:
-                existing = {
-                    r[0]
-                    for r in cur.execute(
-                        "SELECT name FROM sqlite_master WHERE type = 'table'"
-                    ).fetchall()
-                }
-                for table_name, order_col in COACH_PLAN_TABLES:
-                    hasher.update(f"TABLE:{table_name}\n".encode("ascii"))
-                    if table_name not in existing:
-                        hasher.update(b"MISSING\n")
-                        continue
-                    cur.execute(f"SELECT * FROM {table_name} ORDER BY {order_col} ASC")
-                    cols = [d[0] for d in (cur.description or ())]
-                    hasher.update(("COLS:" + ",".join(cols) + "\n").encode("utf-8"))
-                    for row in cur.fetchall():
-                        total_rows += 1
-                        hasher.update(b"ROW:")
-                        for idx in range(len(cols)):
-                            hasher.update(_encode_cell_for_hash(row[idx]))
-                        hasher.update(b"\n")
-    except (sqlite3.Error, OSError):
-        return "READ_ERROR", False
-
-    if total_rows == 0:
-        return EMPTY_COACH_PLAN_DIGEST, True
-    return hasher.hexdigest(), True

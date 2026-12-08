@@ -1831,7 +1831,6 @@ def compose_retry_prompt(
     user_display_text: str,
     action: str,
     ordinal: int,
-    thread_coach_mutated: bool,
     proposal_snapshot_text: str | None,
     local_date: str | None = None,
     clock_line: str,
@@ -1840,7 +1839,6 @@ def compose_retry_prompt(
     canonical_prior_pairs: list[tuple[str, str]] | None = None,
 ) -> str:
     """Compose retry prompt, injecting state-inspection guard and refreshing read-only clock."""
-    needs_guard = (action == "apply") or thread_coach_mutated or (ordinal >= 3)
     body = (
         canonical_intent_body
         if canonical_intent_body is not None
@@ -1856,6 +1854,7 @@ def compose_retry_prompt(
         is_fork_turn1 = ordinal == 1 and (
             bool(fork_prior_pairs) or "<prior_conversation>\n" in original_prompt_sent
         )
+    needs_guard = (action == "apply") or (ordinal >= 3) or (ordinal == 1 and canonical_prior_pairs is not None)
 
     if action == "apply":
         # Apply retries preserve frozen proposal_snapshot_text dates; Turn-1 forked apply
@@ -1926,7 +1925,6 @@ def compose_fork_prompt(
     failed_user_display_text: str | None = None,
     failed_user_intent_body: str | None = None,
     failed_turn_action: str | None = None,
-    source_coach_mutated: bool = False,
     intent_body_out: list[str] | None = None,
 ) -> tuple[str, str, str, str]:
     """Compose a cross-provider `/fork` Turn-1 prompt with newest-first history trimming.
@@ -1957,22 +1955,17 @@ def compose_fork_prompt(
                 if failed_user_intent_body is not None
                 else display_text
             )
-        needs_guard = True
     elif action == "apply":
         effective_action = "apply"
         display_text, target_instruction = build_apply_texts(user_message)
-        needs_guard = True
     elif action == "message":
         effective_action = "message"
         display_text = (user_message or "").strip()
         target_instruction = display_text
-        needs_guard = source_coach_mutated
     else:
         raise ValueError(f"Unsupported fork action: {action!r}")
 
-    mandatory_tail_parts: list[str] = []
-    if needs_guard:
-        mandatory_tail_parts.append(STATE_INSPECTION_GUARD)
+    mandatory_tail_parts: list[str] = [STATE_INSPECTION_GUARD]
     if effective_action == "apply" and proposal_snapshot_text:
         mandatory_tail_parts.append(proposal_snapshot_text)
     mandatory_tail_parts.append(f"Current request:\n{target_instruction}")

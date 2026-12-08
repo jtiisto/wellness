@@ -78,7 +78,7 @@ class AssistantRepositoryTest {
         val receipt = repo.fetchAttemptReceipt("att-42")
         assertEquals("att-42", receipt.attemptId)
         assertEquals(42L, receipt.threadId)
-        assertTrue(receipt.coachMutated)
+        assertEquals("completed", receipt.status)
 
         val active = repo.active()
         assertNotNull(active)
@@ -277,7 +277,6 @@ class AssistantRepositoryTest {
                 "status": "completed",
                 "resumable": true,
                 "proposal_open": false,
-                "coach_mutated": false,
                 "created_at": "2030-01-15T10:00:00Z",
                 "updated_at": "2030-01-15T10:01:00Z",
                 "server_extra_badge": "beta"
@@ -289,7 +288,6 @@ class AssistantRepositoryTest {
                 "status": "completed",
                 "resumable": true,
                 "proposal_open": false,
-                "coach_mutated": false,
                 "created_at": "2030-01-10T09:00:00Z",
                 "updated_at": "2030-01-10T09:02:00Z"
               }
@@ -699,7 +697,7 @@ class AssistantRepositoryTest {
             when {
                 request.method == HttpMethod.Delete -> respondJson("""{"deleted":true}""")
                 request.url.encodedPath.endsWith("/stop") ->
-                    respondJson("""{"status":"cancelled","attempt_id":"att-1","coach_mutated":false}""")
+                    respondJson("""{"status":"cancelled","attempt_id":"att-1"}""")
                 request.url.encodedPath.endsWith("/dismiss-proposal") ->
                     respondJson("""{"proposal_open":false}""")
                 else -> respondJson(
@@ -762,7 +760,6 @@ class AssistantRepositoryTest {
                 "resumable": true,
                 "proposal_open": true,
                 "proposal_message_id": 12,
-                "coach_mutated": false,
                 "created_at": "2030-01-15T18:30:00Z",
                 "updated_at": "2030-01-15T18:31:00Z",
                 "extra_flag": "keep-me"
@@ -775,7 +772,6 @@ class AssistantRepositoryTest {
                 "resumable": true,
                 "proposal_open": true,
                 "proposal_message_id": 18,
-                "coach_mutated": false,
                 "created_at": "2030-01-16T09:00:00Z",
                 "updated_at": "2030-01-16T09:02:00Z"
               }
@@ -790,7 +786,6 @@ class AssistantRepositoryTest {
               "resumable": true,
               "proposal_open": true,
               "proposal_message_id": 12,
-              "coach_mutated": false,
               "created_at": "2030-01-15T18:30:00Z",
               "updated_at": "2030-01-15T18:31:00Z",
               "extra_detail_key": 7,
@@ -990,43 +985,43 @@ class AssistantRepositoryTest {
 
         const val ATTEMPT_RECEIPT_JSON =
             """{"attempt_id":"att-42","thread_id":42,"message_id":12,""" +
-                """"status":"completed","coach_mutated":true}"""
+                """"status":"completed"}"""
 
         const val HISTORY_42_ONLY_JSON =
             """[{"id":42,"title":"Move session 2030-01-16","provider":"agy","model":"gemini-4-carbon-high",""" +
-                """"status":"completed","resumable":true,"proposal_open":false,"coach_mutated":false,""" +
+                """"status":"completed","resumable":true,"proposal_open":false,""" +
                 """"created_at":"2030-01-15T18:30:00Z","updated_at":"2030-01-15T18:31:00Z"}]"""
 
         const val HISTORY_42_AND_99_JSON =
             """[{"id":42,"title":"Move session 2030-01-16","provider":"agy","model":"gemini-4-carbon-high",""" +
-                """"status":"completed","resumable":true,"proposal_open":false,"coach_mutated":false,""" +
+                """"status":"completed","resumable":true,"proposal_open":false,""" +
                 """"created_at":"2030-01-15T18:30:00Z","updated_at":"2030-01-15T18:31:00Z"},""" +
                 """{"id":99,"title":"Old session 2030-01-10","provider":"claude","model":"sonnet",""" +
-                """"status":"completed","resumable":true,"proposal_open":false,"coach_mutated":false,""" +
+                """"status":"completed","resumable":true,"proposal_open":false,""" +
                 """"created_at":"2030-01-10T09:00:00Z","updated_at":"2030-01-10T09:02:00Z"}]"""
 
         const val THREAD_42_DETAIL_JSON =
             """{"id":42,"title":"Move session 2030-01-16","provider":"agy","model":"gemini-4-carbon-high",""" +
-                """"status":"completed","resumable":true,"proposal_open":false,"coach_mutated":false,""" +
+                """"status":"completed","resumable":true,"proposal_open":false,""" +
                 """"created_at":"2030-01-15T18:30:00Z","updated_at":"2030-01-15T18:31:00Z",""" +
                 """"messages":[{"id":11,"ordinal":0,"role":"user","action":"message",""" +
                 """"display_text":"Move 2030-01-16 session to 2030-01-18","attempt_id":"","attempt_num":1,""" +
-                """"status":"completed","coach_mutated":false,"created_at":"2030-01-15T18:30:00Z",""" +
+                """"status":"completed","created_at":"2030-01-15T18:30:00Z",""" +
                 """"started_at":"2030-01-15T18:30:00Z","completed_at":"2030-01-15T18:30:00Z"},""" +
                 """{"id":12,"ordinal":1,"role":"assistant","action":"message","display_text":"",""" +
                 """"response_markdown":"[ok] Proposed move from `2030-01-16` to `2030-01-18`.",""" +
-                """"attempt_id":"att-42","attempt_num":1,"status":"completed","coach_mutated":false,""" +
+                """"attempt_id":"att-42","attempt_num":1,"status":"completed",""" +
                 """"created_at":"2030-01-15T18:30:00Z","started_at":"2030-01-15T18:30:00Z",""" +
                 """"completed_at":"2030-01-15T18:31:00Z"}]}"""
 
         const val THREAD_77_DETAIL_JSON =
             """{"id":77,"title":"Active session 2030-01-17","provider":"claude","model":"sonnet",""" +
-                """"status":"completed","resumable":true,"proposal_open":false,"coach_mutated":false,""" +
+                """"status":"completed","resumable":true,"proposal_open":false,""" +
                 """"created_at":"2030-01-17T08:00:00Z","updated_at":"2030-01-17T08:02:00Z","messages":[]}"""
 
         const val THREAD_99_DETAIL_JSON =
             """{"id":99,"title":"Old session 2030-01-10","provider":"claude","model":"sonnet",""" +
-                """"status":"completed","resumable":true,"proposal_open":false,"coach_mutated":false,""" +
+                """"status":"completed","resumable":true,"proposal_open":false,""" +
                 """"created_at":"2030-01-10T09:00:00Z","updated_at":"2030-01-10T09:02:00Z","messages":[]}"""
     }
 }

@@ -118,7 +118,6 @@ class AssistantViewModelTest {
         attemptId = attemptId,
         attemptNum = 1,
         status = status,
-        coachMutated = false,
         errorMessage = if (status == "failed") "Provider timeout" else null,
         createdAt = "2030-01-15T18:30:00Z",
         startedAt = "2030-01-15T18:30:00Z",
@@ -146,7 +145,6 @@ class AssistantViewModelTest {
         resumable = resumable,
         proposalOpen = proposalOpen,
         proposalMessageId = proposalMessageId,
-        coachMutated = false,
         createdAt = "2030-01-15T18:30:00Z",
         updatedAt = "2030-01-15T18:31:00Z",
         messages = messages,
@@ -201,7 +199,6 @@ class AssistantViewModelTest {
                 threadId = 7L,
                 messageId = 99L,
                 status = "completed",
-                coachMutated = false,
             )
         }
         coEvery { barrier.run() } returns null
@@ -596,7 +593,6 @@ class AssistantViewModelTest {
                 status = "completed",
                 resumable = true,
                 proposalOpen = false,
-                coachMutated = false,
                 createdAt = "2030-01-15T19:00:00Z",
                 updatedAt = "2030-01-15T19:00:00Z",
             ),
@@ -607,7 +603,6 @@ class AssistantViewModelTest {
                 status = "completed",
                 resumable = true,
                 proposalOpen = false,
-                coachMutated = false,
                 createdAt = "2030-01-15T18:30:00Z",
                 updatedAt = "2030-01-15T18:31:00Z",
             ),
@@ -623,7 +618,6 @@ class AssistantViewModelTest {
         coEvery { repository.stopTurn(55L, "att-running") } returns StopTurnResponseDto(
             status = "cancelled",
             attemptId = "att-running",
-            coachMutated = false,
         )
         pollGate.complete(
             FetchedAssistantThread(
@@ -960,7 +954,6 @@ class AssistantViewModelTest {
         coEvery { repository.stopTurn(92L, "att-fork-92") } returns StopTurnResponseDto(
             status = "cancelled",
             attemptId = "att-fork-92",
-            coachMutated = false,
         )
         tick0Gate.complete(FetchedAssistantThread(threadDetail(id = 92L, status = "cancelled"), "{}"))
         store.stopTurn(92L, "att-fork-92")
@@ -1024,7 +1017,6 @@ class AssistantViewModelTest {
         coEvery { repository.stopTurn(94L, "att-94") } returns StopTurnResponseDto(
             status = "cancelled",
             attemptId = "att-94",
-            coachMutated = false,
         )
         secondTickGate94.complete(FetchedAssistantThread(liveApply94.copy(status = "cancelled"), "{}"))
         vm.confirmStopTurn(vm.ui.value.stopConfirmation!!)
@@ -1148,7 +1140,6 @@ class AssistantViewModelTest {
                     resumable = true,
                     proposalOpen = true,
                     proposalMessageId = 55L,
-                    coachMutated = false,
                     createdAt = "2030-01-15T19:40:00Z",
                     updatedAt = "2030-01-15T19:41:00Z",
                 ),
@@ -1160,7 +1151,6 @@ class AssistantViewModelTest {
                     resumable = true,
                     proposalOpen = true,
                     proposalMessageId = 88L,
-                    coachMutated = false,
                     createdAt = "2030-01-15T19:40:00Z",
                     updatedAt = "2030-01-15T19:41:00Z",
                 ),
@@ -1358,7 +1348,6 @@ class AssistantViewModelTest {
                 status = "completed",
                 resumable = true,
                 proposalOpen = false,
-                coachMutated = false,
                 createdAt = "2030-01-15T19:55:00Z",
                 updatedAt = "2030-01-15T19:56:00Z",
             ),
@@ -1416,7 +1405,6 @@ class AssistantViewModelTest {
                     resumable = true,
                     proposalOpen = false,
                     proposalMessageId = null,
-                    coachMutated = false,
                     createdAt = "2030-01-15T20:00:00Z",
                     updatedAt = "2030-01-15T20:04:00Z",
                 ),
@@ -1491,7 +1479,6 @@ class AssistantViewModelTest {
                     status = "completed",
                     resumable = true,
                     proposalOpen = false,
-                    coachMutated = false,
                     createdAt = "2030-01-15T20:10:00Z",
                     updatedAt = "2030-01-15T20:11:00Z",
                 ),

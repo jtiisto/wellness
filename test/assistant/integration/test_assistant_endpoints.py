@@ -772,7 +772,6 @@ class TestReadOnlyDiscoveryAndDisabledModule:
                         "thread_id": tid,
                         "message_id": mid,
                         "status": live_att.json()["status"],
-                        "coach_mutated": False,
                     }
                     assert live_att.json()["status"] in ("pending", "running")
 
@@ -783,7 +782,6 @@ class TestReadOnlyDiscoveryAndDisabledModule:
                         "thread_id": tid,
                         "message_id": mid,
                         "status": "completed",
-                        "coach_mutated": False,
                     }
                     assert (await ac.get("/api/assistant/active")).json() == {}
             finally:
@@ -923,7 +921,6 @@ class TestMultiTurnWorkflowAcrossProviders:
 
                     rec1 = await _wait_until_attempt_terminal(ac, t1["attempt_id"])
                     assert rec1["status"] == "completed"
-                    assert rec1["coach_mutated"] is False
 
                     detail1 = (await ac.get(f"/api/assistant/threads/{tid}")).json()
                     assert detail1["provider"] == provider
@@ -932,7 +929,6 @@ class TestMultiTurnWorkflowAcrossProviders:
                     assert detail1["proposal_open"] is True
                     prop1_id = detail1["proposal_message_id"]
                     assert prop1_id == t1["message_id"]
-                    assert detail1["coach_mutated"] is False
 
                     msgs1 = detail1["messages"]
                     assert [m["ordinal"] for m in msgs1] == [0, 1]
@@ -1039,13 +1035,11 @@ class TestMultiTurnWorkflowAcrossProviders:
                         "thread_id": tid,
                         "message_id": t3["message_id"],
                         "status": "completed",
-                        "coach_mutated": True,
                     }
 
                     detail3 = (await ac.get(f"/api/assistant/threads/{tid}")).json()
                     assert detail3["proposal_open"] is False
                     assert "proposal_message_id" not in detail3
-                    assert detail3["coach_mutated"] is True
                     assert [m["ordinal"] for m in detail3["messages"]] == [0, 1, 2, 3, 4, 5]
                     assert detail3["messages"][4]["action"] == "apply"
                     assert (
@@ -1053,13 +1047,11 @@ class TestMultiTurnWorkflowAcrossProviders:
                         == "Apply: Also remove obsolete_2030_01_20.md"
                     )
                     assert detail3["messages"][5]["action"] == "apply"
-                    assert detail3["messages"][5]["coach_mutated"] is True
                     assert "[ok] Moved Lower Strength" in detail3["messages"][5]["response_markdown"]
 
-                    # GET /threads lists thread summary with coach_mutated == True
+                    # GET /threads lists the applied thread first
                     threads_list = (await ac.get("/api/assistant/threads")).json()
                     assert threads_list[0]["id"] == tid
-                    assert threads_list[0]["coach_mutated"] is True
             finally:
                 if coord is not None:
                     await coord.shutdown()
@@ -1088,7 +1080,7 @@ class TestMultiTurnWorkflowAcrossProviders:
         assert "<approved_proposal_snapshot>" in invs[2]["prompt"]
         assert "Apply with these adjustments:\nAlso remove obsolete_2030_01_20.md" in invs[2]["prompt"]
 
-    def test_agy_apply_syncback_conflict_marks_failed_while_preserving_coach_mutated_digest(
+    def test_agy_apply_syncback_conflict_marks_failed_while_keeping_coach_write(
         self,
         test_app,
         cli_harness: FakeCliHarness,
@@ -1148,13 +1140,13 @@ class TestMultiTurnWorkflowAcrossProviders:
                     )
                     aid2 = r2.json()["attempt_id"]
                     settled2 = await _wait_until_attempt_terminal(ac, aid2)
-                    # Phase-1 conflict flips status to failed, while post-turn SHA-256 digest still records coach_mutated == True!
+                    # Phase-1 conflict flips status to failed, while the coach.db write the CLI
+                    # made before the conflict stays in place (the client syncs Coach anyway).
                     assert settled2["status"] == "failed"
-                    assert settled2["coach_mutated"] is True
+                    assert _coach_plan_dates(tmp_coach_db) == ["2030-01-22"]
 
                     detail = (await ac.get(f"/api/assistant/threads/{tid}")).json()
                     assert detail["status"] == "failed"
-                    assert detail["coach_mutated"] is True
                     assert "plans/program.md" in (detail["messages"][-1].get("error_message") or "")
             finally:
                 assistant_mod.sync_agy_workspace_markdown_to_llm_dir = orig_attr
@@ -1735,7 +1727,7 @@ class TestRequestDedupAndErrorPrecedence:
 
 
 class TestRetryForkAndStopPrecedence:
-    def test_retry_turn1_and_failed_apply_turn_preserves_sticky_coach_mutated_and_started_at_across_restart(
+    def test_retry_turn1_and_failed_apply_turn_preserves_started_at_across_restart(
         self,
         test_app,
         cli_harness: FakeCliHarness,
@@ -1828,11 +1820,11 @@ class TestRetryForkAndStopPrecedence:
                     app1 = r_app.json()
                     app1_settled = await _wait_until_attempt_terminal(ac, app1["attempt_id"])
                     assert app1_settled["status"] == "failed"
-                    # Post-turn SHA-256 digest caught the coach.db mutation despite CLI crash!
-                    assert app1_settled["coach_mutated"] is True
+                    # The coach.db write survives the CLI crash; the failed Apply still settles.
+                    assert _coach_plan_dates(tmp_coach_db) == ["2030-01-24"]
                     assert (await ac.get(f"/api/assistant/threads/{tid}")).json()[
-                        "coach_mutated"
-                    ] is True
+                        "status"
+                    ] == "failed"
 
                     # Retry failed Apply Turn 2 (even under a different client timezone!)
                     await asyncio.sleep(0.02)
@@ -1855,12 +1847,11 @@ class TestRetryForkAndStopPrecedence:
 
                     app2_settled = await _wait_until_attempt_terminal(ac, app2["attempt_id"])
                     assert app2_settled["status"] == "completed"
-                    # Attempt 2 itself did not mutate coach.db again, so message/receipt coach_mutated == False,
-                    # while sticky threads.coach_mutated stays True!
-                    assert app2_settled["coach_mutated"] is False
+                    # Attempt 2 itself did not change coach.db again.
+                    assert _coach_plan_dates(tmp_coach_db) == ["2030-01-24"]
 
                     detail_final = (await ac.get(f"/api/assistant/threads/{tid}")).json()
-                    assert detail_final["coach_mutated"] is True
+                    assert detail_final["status"] == "completed"
                     apply_msg = detail_final["messages"][-1]
                     assert apply_msg["attempt_num"] == 2
                     assert apply_msg["started_at"] == app2["started_at"]
@@ -1886,7 +1877,7 @@ class TestRetryForkAndStopPrecedence:
                     base_url="http://testserver",
                 ) as ac2:
                     after_restart = (await ac2.get(f"/api/assistant/threads/{tid}")).json()
-                    assert after_restart["coach_mutated"] is True
+                    assert after_restart["status"] == "completed"
                     restarted_msg = after_restart["messages"][-1]
                     assert restarted_msg["attempt_id"] == app2["attempt_id"]
                     assert restarted_msg["attempt_num"] == 2
@@ -2001,14 +1992,14 @@ class TestRetryForkAndStopPrecedence:
                         ac, rf_apply_retry.json()["attempt_id"]
                     )
                     assert settled_apply_retry["status"] == "completed"
-                    assert settled_apply_retry["coach_mutated"] is True
+                    assert _coach_plan_dates(tmp_coach_db) == ["2030-01-22"]
 
                     child_apply_detail = (
                         await ac.get(f"/api/assistant/threads/{child_apply_tid}")
                     ).json()
                     assert child_apply_detail["forked_from_id"] == src_a
                     assert child_apply_detail["provider"] == "claude"
-                    assert child_apply_detail["coach_mutated"] is True
+                    assert child_apply_detail["status"] == "completed"
 
                     # --- Mode 2: fork(action="recover") + source deletion + child /retry ---
                     rb = await ac.post(
@@ -2073,7 +2064,7 @@ class TestRetryForkAndStopPrecedence:
                         ac, rf_rec_retry.json()["attempt_id"]
                     )
                     assert settled_rec_retry["status"] == "completed"
-                    assert settled_rec_retry["coach_mutated"] is True
+                    assert _coach_plan_dates(tmp_coach_db) == ["2030-01-22", "2030-01-26"]
 
                     # --- Mode 3: fork(action="message") ---
                     rf_msg = await ac.post(
@@ -2106,8 +2097,9 @@ class TestRetryForkAndStopPrecedence:
         assert "Proposal A: move 2030-01-20 to 2030-01-22." in invs[2]["prompt"]
         assert "<state_inspection_guard>" in invs[6]["prompt"]
         assert "Proposal B: add session on 2030-01-26." in invs[6]["prompt"]
-        # Fork(message) ran in read-only mode with prior conversation included
+        # Fork(message) ran in read-only mode with prior conversation and the guard included
         assert "<prior_conversation>" in invs[7]["prompt"]
+        assert "<state_inspection_guard>" in invs[7]["prompt"]
         assert invs[7]["ro_probe"]["direct_blocked"] is True
 
     def test_stop_lookup_precedence_and_post_delete_idempotent_receipt(
@@ -2150,7 +2142,6 @@ class TestRetryForkAndStopPrecedence:
                     assert s1.json() == {
                         "status": "completed",
                         "attempt_id": aid_a,
-                        "coach_mutated": False,
                     }
 
                     # 2. /stop on thread B passing thread A's attempt_id -> 409 attempt_mismatch
@@ -2175,7 +2166,6 @@ class TestRetryForkAndStopPrecedence:
                     assert s_after_del.json() == {
                         "status": "completed",
                         "attempt_id": aid_a,
-                        "coach_mutated": False,
                     }
                     assert (await ac.get(f"/api/assistant/attempts/{aid_a}")).status_code == 200
 

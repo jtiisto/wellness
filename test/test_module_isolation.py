@@ -104,9 +104,9 @@ def test_two_assistant_routers_are_isolated(tmp_path):
             """
             INSERT INTO threads
                 (title, provider, model, provider_session_id, starter_id,
-                 forked_from_id, open_proposal_message_id, coach_mutated,
+                 forked_from_id, open_proposal_message_id,
                  created_at, updated_at)
-            VALUES ('Only in A', 'agy', NULL, 'sid-a', NULL, NULL, NULL, 0,
+            VALUES ('Only in A', 'agy', NULL, 'sid-a', NULL, NULL, NULL,
                     '2030-01-10T10:00:00.000000Z', '2030-01-10T10:00:00.000000Z')
             """
         )

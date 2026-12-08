@@ -2,7 +2,7 @@
 
 ## Overview
 
-Wellness is a modular, self-hosted health application: five user-facing modules plus two headless (API-only) modules, sharing a unified backend, and **two clients** — an offline-capable PWA (focused on Journal, Coach, Trends, and Analysis) and a native Android app — speaking the same protocols against the same server. A module owns its own SQLite database, API router, sync protocol, and frontend state — with deliberate, documented departures: Trends owns no database (it reads the others' through read-only accessors), Assistant has an Android tab and no PWA surface (plus a read-only `coach.db` plan-watermark check), HR has no tab on either client (its writing client is the Android app; its readers are a CLI and an MCP server), and Garmin is a headless command surface with a one-table device-clock DB.
+Wellness is a modular, self-hosted health application: five user-facing modules plus two headless (API-only) modules, sharing a unified backend, and **two clients** — an offline-capable PWA (focused on Journal, Coach, Trends, and Analysis) and a native Android app — speaking the same protocols against the same server. A module owns its own SQLite database, API router, sync protocol, and frontend state — with deliberate, documented departures: Trends owns no database (it reads the others' through read-only accessors), Assistant has an Android tab and no PWA surface, HR has no tab on either client (its writing client is the Android app; its readers are a CLI and an MCP server), and Garmin is a headless command surface with a one-table device-clock DB.
 
 ```
   ┌──────────────────────────────┐      ┌──────────────────────────────┐
@@ -595,7 +595,7 @@ turn notifications fire regardless of the active tab.
   `proposal_message_id`, `progress_step`, `error_message`, `completed_at`,
   `response_markdown`, `active`) are omitted on the wire. Required booleans and
   scalars (`turn_timeout_sec`, `models`, `requires_input`, `resumable`,
-  `proposal_open`, `coach_mutated`, `action`, `attempt_id`, `attempt_num`,
+  `proposal_open`, `action`, `attempt_id`, `attempt_num`,
   `started_at`) are **always emitted**.
 - **Empty mutation bodies:** `/stop` requires `{attempt_id}` and `/retry`
   requires `{expected_attempt_id}` (`422` if omitted). `/dismiss-proposal`
@@ -612,12 +612,12 @@ turn notifications fire regardless of the active tab.
 | `GET` | `/api/assistant/config` | → `{default_provider, turn_timeout_sec, providers: [{id, label, available, default_model?, models[]}]}` |
 | `GET` | `/api/assistant/starters` | → `[{id, label, description, icon?, requires_input, placeholder?}]` |
 | `GET` | `/api/assistant/active` | → `{active?: {thread_id, message_id, attempt_id, attempt_num, status, action, started_at}}` (`{}` when idle; runs orphan settlement first) |
-| `GET` | `/api/assistant/attempts/{attempt_id}` | → `{attempt_id, thread_id, message_id, status, coach_mutated}` (`404 attempt_not_found`; reads `attempt_receipts` and live `messages` in one `read_transaction` snapshot) |
-| `GET` | `/api/assistant/threads` | → newest-50 by `updated_at DESC, id DESC`: `[{id, title, provider, model?, forked_from_id?, status, resumable, proposal_open, proposal_message_id?, coach_mutated, created_at, updated_at}]` |
+| `GET` | `/api/assistant/attempts/{attempt_id}` | → `{attempt_id, thread_id, message_id, status}` (`404 attempt_not_found`; reads `attempt_receipts` and live `messages` in one `read_transaction` snapshot) |
+| `GET` | `/api/assistant/threads` | → newest-50 by `updated_at DESC, id DESC`: `[{id, title, provider, model?, forked_from_id?, status, resumable, proposal_open, proposal_message_id?, created_at, updated_at}]` |
 | `POST` | `/api/assistant/threads` | `{client_request_id?, provider?, model?, starter_id?, sync_note?, message?}` → `201 {thread_id, message_id, attempt_id, attempt_num, started_at, status: "pending"}` |
-| `GET` | `/api/assistant/threads/{id}` | → `{id, title, provider, model?, forked_from_id?, status, resumable, proposal_open, proposal_message_id?, coach_mutated, created_at, updated_at, messages: [...]}` (runs orphan settlement first; single read snapshot) |
+| `GET` | `/api/assistant/threads/{id}` | → `{id, title, provider, model?, forked_from_id?, status, resumable, proposal_open, proposal_message_id?, created_at, updated_at, messages: [...]}` (runs orphan settlement first; single read snapshot) |
 | `POST` | `/api/assistant/threads/{id}/messages` | `{client_request_id?, action?: "message" \| "apply", proposal_message_id?, sync_note?, message?}` → `201 {thread_id, message_id, attempt_id, attempt_num, started_at, status: "pending"}` |
-| `POST` | `/api/assistant/threads/{id}/stop` | `{attempt_id}` → `200 {status, attempt_id, coach_mutated}` |
+| `POST` | `/api/assistant/threads/{id}/stop` | `{attempt_id}` → `200 {status, attempt_id}` |
 | `POST` | `/api/assistant/threads/{id}/retry` | `{client_request_id?, expected_attempt_id, sync_note?}` → `201 {thread_id, message_id, attempt_id, attempt_num, started_at, status: "pending"}` |
 | `POST` | `/api/assistant/threads/{id}/fork` | `{client_request_id?, provider, model?, action: "message" \| "apply" \| "recover", proposal_message_id?, expected_attempt_id?, sync_note?, message?}` → `201 {thread_id, message_id, attempt_id, attempt_num, started_at, status: "pending"}` |
 | `POST` | `/api/assistant/threads/{id}/dismiss-proposal` | `{proposal_message_id?}` → `200 {proposal_open: false}` |
@@ -630,7 +630,7 @@ turn notifications fire regardless of the active tab.
   "pending"`, `attempt_id = <uuid>`, `attempt_num = 1`, `started_at =
   created_at`); Turn `k` creates user `2k-2` and assistant `2k-1`.
 - Each item in `messages[]` carries `{id, ordinal, role, action, display_text,
-  attempt_id, attempt_num, status, coach_mutated, created_at, started_at}` plus
+  attempt_id, attempt_num, status, created_at, started_at}` plus
   optional `response_markdown`, `progress_step`, `error_message`, `completed_at`.
   (`prompt_sent`, `consumed_proposal_id`, `proposal_snapshot_text`, `runner_pgid`,
   `runner_birth_id`, `runner_boot_id`, and `cli_metadata` stay server-internal.)
@@ -640,9 +640,7 @@ turn notifications fire regardless of the active tab.
   (`"pending" | "running" | "completed" | "failed" | "cancelled"`); thread
   `resumable` is `true` iff `provider_session_id` is non-null.
 - Thread `proposal_open` is `open_proposal_message_id is not None` (emitting
-  `proposal_message_id` when `true`). Thread `coach_mutated` is a sticky boolean
-  (`true` once **any** attempt on the thread mutates Coach plans, preserved
-  across later retries). Every turn admission, completion, and orphan settlement
+  `proposal_message_id` when `true`). Every turn admission, completion, and orphan settlement
   updates `threads.updated_at` so retried older threads rise to position 0 of
   `GET /threads`.
 
@@ -686,10 +684,10 @@ from FastAPI's bare `{"detail": "Not Found"}` when
     settlement within its strict `3.5s` budget (whether waiting on an initial
     read or `coordinator.lock` — in which case cancellation may not have been
     recorded yet — or waiting on process-group shutdown, pipe cleanup, `agy`
-    `*.md` sync-back, the post-turn `coach.db` digest, or the final
+    `*.md` sync-back, or the final
     `BEGIN IMMEDIATE` receipt commit). `.assistant_ro_guard` stays active
-    through `VERIFIED_GONE`, pipe cleanup, `agy` sync-back, and the `coach.db`
-    digest and is unlinked inside the coordinator lock immediately before the
+    through `VERIFIED_GONE`, pipe cleanup and `agy` sync-back, and is unlinked
+    inside the coordinator lock immediately before the
     final receipt commit, while the **single-flight slot** stays occupied and
     `done_event` stays unset until that final receipt commit completes; clients
     keep polling and allow retrying `Stop`.
@@ -701,12 +699,12 @@ from FastAPI's bare `{"detail": "Not Found"}` when
   malformed types, e.g. missing `attempt_id` on `/stop` or missing
   `expected_attempt_id` on `/retry`).
 
-**Data model (`assistant.db`, migration 1 — `messages.started_at` persisted and updated on `/retry`):**
+**Data model (`assistant.db` after migration 2, which drops the `coach_mutated` column that migration 1 created on `threads`, `messages` and `attempt_receipts` — `messages.started_at` persisted and updated on `/retry`):**
 ```sql
 threads  (id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL,
           provider TEXT NOT NULL, model TEXT, provider_session_id TEXT,
           starter_id TEXT, forked_from_id INTEGER,
-          open_proposal_message_id INTEGER, coach_mutated INTEGER NOT NULL,
+          open_proposal_message_id INTEGER,
           created_at TEXT NOT NULL, updated_at TEXT NOT NULL)
 messages (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id INTEGER NOT NULL,
           ordinal INTEGER NOT NULL, role TEXT NOT NULL, action TEXT NOT NULL,
@@ -715,7 +713,7 @@ messages (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id INTEGER NOT NULL,
           prompt_sent TEXT, response_markdown TEXT, attempt_id TEXT NOT NULL,
           attempt_num INTEGER NOT NULL, status TEXT NOT NULL,
           progress_step TEXT, runner_pgid INTEGER, runner_birth_id TEXT,
-          runner_boot_id TEXT, coach_mutated INTEGER NOT NULL,
+          runner_boot_id TEXT,
           error_message TEXT, cli_metadata TEXT,
           created_at TEXT NOT NULL,
           started_at TEXT NOT NULL,   -- minted on admission & overwritten on /retry
@@ -724,7 +722,7 @@ messages (id INTEGER PRIMARY KEY AUTOINCREMENT, thread_id INTEGER NOT NULL,
           FOREIGN KEY(thread_id) REFERENCES threads(id) ON DELETE CASCADE)
 attempt_receipts (attempt_id TEXT PRIMARY KEY, thread_id INTEGER NOT NULL,
                   message_id INTEGER NOT NULL, status TEXT NOT NULL,
-                  coach_mutated INTEGER NOT NULL, completed_at TEXT NOT NULL)
+                  completed_at TEXT NOT NULL)
 request_dedup (client_request_id TEXT PRIMARY KEY, method_path TEXT NOT NULL,
                payload_hash TEXT NOT NULL, receipt_json TEXT NOT NULL,
                created_at TEXT NOT NULL)
@@ -913,9 +911,8 @@ transaction while retaining `request_dedup` (pruned after 24h) and
      no `LIVE_OR_AMBIGUOUS` owner), commits `terminal_status` (`'failed'` for
      startup and overdue GET/POST reapers; `'cancelled'` for ownerless `/stop`:
      sets `messages.status = terminal_status`, `error_message` when `'failed'`,
-     `progress_step = NULL`, `completed_at = now`, conservatively sets
-     `coach_mutated = 1` when `action == 'apply'` else `0`, inserts
-     `attempt_receipts`, updates sticky `threads.coach_mutated` and
+     `progress_step = NULL`, `completed_at = now`, inserts
+     `attempt_receipts`, updates
      `threads.updated_at = now`, and preserves `threads.open_proposal_message_id`
      when `action == 'message'` else `NULL`), **populates
      `settled_receipt_box[0]` with that committed receipt**, **removes
@@ -976,7 +973,7 @@ transaction while retaining `request_dedup` (pruned after 24h) and
         subsequent `cancel_event` leaves outcome and post-success sync-back
         intact.
      3. In `finally:` (all blocking OS/filesystem/SQLite operations — including
-        `proc.wait()`, `/proc` scans, `agy` `*.md` sync-back, and `coach.db` /
+        `proc.wait()`, `/proc` scans, `agy` `*.md` sync-back, and
         `assistant.db` queries — run **off the event loop via
         `asyncio.to_thread`** so `/stop`'s `3.5s` deadline always fires
         promptly):
@@ -1010,12 +1007,8 @@ transaction while retaining `request_dedup` (pruned after 24h) and
         runs the directory-fd-confined two-phase `*.md` sync-back via
         `asyncio.to_thread` below (any sync-back conflict or `OSError` flips
         attempt outcome to `status = 'failed'` with `error_message` before the
-        next step, **without** skipping digest sampling or receipt settlement!).
-     6. **Next**, samples the post-turn `coach.db` SHA-256 plan digest via
-        `asyncio.to_thread` (so even if `agy` markdown sync-back or CLI
-        execution timed out, failed, or cancelled *after* mutating `coach.db`,
-        `coach_mutated = true` is still recorded accurately!).
-     7. **Finally**, runs a supervised, fenced finalization loop that acquires
+        next step, **without** skipping receipt settlement!).
+     6. **Finally**, runs a supervised, fenced finalization loop that acquires
         the `AttemptCoordinator` lock and — **inside one lock critical section**
         — unlinks `<resolved_coach_db_path>.assistant_ro_guard` iff owned by
         this attempt (propagating any `OSError` rather than swallowing unlink
@@ -1026,7 +1019,7 @@ transaction while retaining `request_dedup` (pruned after 24h) and
         calls `state.done_event.set()` (releasing `coordinator.lock` across
         retry backoffs on transient `OSError` / `sqlite3.OperationalError` while
         retaining `active_attempt` and the computed terminal outcome so
-        completed turn results and `coach_mutated` are never discarded).
+        completed turn results are never discarded).
      - **Strict `3.5s` `/stop` budget, lock release before waiting, & zero
        post-deadline I/O:** `/stop` runs its entire body inside **one**
        `asyncio.timeout(3.5)` monotonic budget:
@@ -1202,9 +1195,8 @@ side-effect blocking):
        dir_fd=dst_parent_fd)`. Any Phase-1 conflict or Phase-2 `OSError` marks
        the attempt `failed` (`error_message` naming the path, leaving any
        already-applied Phase-2 changes in place for `Retry`'s state-inspection
-       guard) while **still** running the post-turn `coach.db` SHA-256 digest
-       and normal atomic receipt/thread settlement so `coach_mutated = true` is
-       preserved whenever Coach writes already succeeded.
+       guard) while **still** running the normal atomic receipt/thread
+       settlement.
    - **`claude`:**
      - Writes an Assistant-owned `<data_dir>/assistant_mcp_config.json`
        generated strictly from `VETTED_MCP_SERVERS`, and passes
@@ -1238,25 +1230,21 @@ side-effect blocking):
        `codex exec resume` (with `cwd=llm_dir`, confining filesystem writes to
        `llm_dir` while stdio `coach-localdb` writes to `coach.db`).
 
-**Coach plan-mutation detection (`coach_mutated`) — exact SHA-256 plan digest:**
+**Coach plan changes (no server-side detection):**
 
-Assistant computes a read-only (`mode=ro` on `resolved_coach_db_path`) SHA-256
-digest over all ordered rows and columns of the five plan/tombstone tables inside
-one `read_transaction` before CLI launch and again in `run_attempt`'s `finally:`
-(after `GroupState == VERIFIED_GONE` confirms the CLI group has exited):
-- `workout_sessions` (`ORDER BY id`)
-- `session_blocks` (`ORDER BY id`)
-- `planned_exercises` (`ORDER BY id`)
-- `checklist_items` (`ORDER BY id`)
-- `deleted_plans` (`ORDER BY date`)
-
-With ~30–90 scheduled sessions (~500 rows total), the snapshot takes `< 1 ms`
-and detects **every** column edit, exercise/checklist text tweak, block reorder,
-plan creation, or deletion — even if wall clocks stepped backwards — while
-completely ignoring `workout_session_logs`, `exercise_logs`, and
-`deleted_exercise_logs`. `absent -> absent` is unchanged; `absent -> present`
-with any plan rows is mutated; a post-turn read error (or orphan settlement of an
-`apply` turn) biases conservatively to `coach_mutated = true`.
+The Assistant never opens `coach.db` and keeps no record of whether a turn
+changed the Coach plan. Plan changes reach clients through Coach's own sync:
+every `coach_mcp` plan write stamps `workout_sessions.last_modified` or
+`deleted_plans.deleted_at`, the stamps `GET /api/coach/plans-version` and the
+Coach sync delta are built from. The Android client requests a Coach sync the
+first time it observes an attempt as terminal (a thread's latest attempt in a
+live poll or snapshot, an attempt receipt, or a confirmed stop response), once
+per attempt id, whatever the turn's `action` or outcome. The request is a
+prompt, not a guarantee. Independently of it, the Coach client runs a poll
+check on a nominal 30-second cadence while foregrounded and online: it
+requests a sync when local data is dirty, or when `plans-version` returns a
+non-empty version that differs from the last one it consumed. Incremental
+pulls use the client watermark.
 
 **Normal-usage pre-turn sync barrier (Android client obligation):**
 
@@ -2197,11 +2185,11 @@ table below (`<data_dir>/agy_workspace` for `agy`; `llm_dir` for `claude` and
    3. The parsed CommonMark token stream contains a **top-level (`level == 0`) `paragraph_open` token whose source line `.map` is `[last_idx, last_idx + 1]`** (and is the final block in the document) — guaranteeing full CommonMark §4/§5 compliance across fenced code blocks, Types 1–7 HTML blocks (including `# Heading\n<x>\n\`\`\`\n\n[proposal]` and `<div>\n\`\`\`\n\n[proposal]`), nested lists, and blockquotes!
    When accepted, `threads.open_proposal_message_id` is set to this assistant `message.id` (`NULL` otherwise). Unit tests cover both positive (`Simple\n\n[proposal]`, `<div>\n\`\`\`\n\n[proposal]`, `# Heading\n<x>\n\`\`\`\n\n[proposal]`, backtick info-string with `` ` ``, tab-suffixed fence closer) and negative (`<!--\n\n[proposal]`, `<script>\n\n[proposal]`, unclosed fence, indented list item `- item\n\n  [proposal]`, blockquote `> quote\n[proposal]`) fixtures.
 3. **`Apply` turn (`action == "apply"`):** requires `proposal_message_id == threads.open_proposal_message_id` (`409 stale_proposal` on mismatch), snapshots the full resolved proposal markdown + its turn's date context into `messages.proposal_snapshot_text` (and records `consumed_proposal_id = proposal_message_id`), and clears `open_proposal_message_id = NULL` on admission. Empty `message` sends `"Confirmed: apply the proposed changes to the Coach workout plan and any relevant plan markdown files now, then summarize what was updated."` (`display_text = "Apply proposed changes"`); non-empty `message` appends `"Apply with these adjustments:\n<message>"` (`display_text = "Apply: <message>"`).
-4. **Attempt-bound `Retry` (`POST /threads/{id}/retry`):** requires `expected_attempt_id` matching the thread's latest assistant message's `attempt_id` (`409 attempt_mismatch` if another client already retried or advanced the thread), atomically increments `attempt_num`, mints a new `attempt_id` and `started_at`, and resets that assistant row (`status IN ('failed', 'cancelled')`) to `pending` (`coach_mutated = 0` on the message row; sticky `threads.coach_mutated` preserved). **Every** retry with `action == "apply"` (using `proposal_snapshot_text` so proposal dates stay frozen even across timezone changes or source-thread deletion!) **or** `threads.coach_mutated == 1` **or** `ordinal >= 3` injects the state-inspection guard instructing the CLI to inspect current `coach.db` plans and `llm_dir` files before applying remaining changes. Turn 1 (`ordinal == 1`) re-runs from scratch (`provider_session_id` is `NULL`); Turn 2+ (`ordinal >= 3`) resumes `provider_session_id` with the turn's original `action`. To **revise** rather than re-execute a failed `Apply` on a resumable thread, the user sends a normal read-only `action == "message"` turn (or `fork` with `action == "message"`).
+4. **Attempt-bound `Retry` (`POST /threads/{id}/retry`):** requires `expected_attempt_id` matching the thread's latest assistant message's `attempt_id` (`409 attempt_mismatch` if another client already retried or advanced the thread), atomically increments `attempt_num`, mints a new `attempt_id` and `started_at`, and resets that assistant row (`status IN ('failed', 'cancelled')`) to `pending`. **Every** retry with `action == "apply"` (using `proposal_snapshot_text` so proposal dates stay frozen even across timezone changes or source-thread deletion!) **or** `ordinal >= 3`, and every retry of a fork's Turn 1 (a Turn 1 whose row has decodable stored `prior_pairs_json`, including `[]`; prompt text alone never marks a fork for this rule), injects the state-inspection guard instructing the CLI to inspect current `coach.db` plans and `llm_dir` files before applying remaining changes. Turn 1 (`ordinal == 1`) re-runs from scratch (`provider_session_id` is `NULL`); Turn 2+ (`ordinal >= 3`) resumes `provider_session_id` with the turn's original `action`. To **revise** rather than re-execute a failed `Apply` on a resumable thread, the user sends a normal read-only `action == "message"` turn (or `fork` with `action == "message"`).
 5. **Cross-provider `Fork` (`POST /threads/{id}/fork`):** creates a new thread (`forked_from_id = id`) on the chosen `provider`/`model` across three explicit modes:
    - `action == "recover"`: requires `expected_attempt_id` matching the source thread's latest assistant message (`status IN ('failed', 'cancelled')`, else `409 attempt_mismatch` / `invalid_retry_state`). Copies completed prior pairs + state-inspection guard + the failed turn's original user intent and self-contained `proposal_snapshot_text` (persisted onto the new child's `messages.proposal_snapshot_text` at admission so later deletion of the source thread never breaks child retries!), running with write permissions iff the failed turn had `action == "apply"`.
    - `action == "apply"` (source thread has `open_proposal_message_id == proposal_message_id`): copies completed turns + self-contained `proposal_snapshot_text` onto the child turn + state-inspection guard + the `Apply` instruction (plus optional adjustment `message`), clearing `open_proposal_message_id` on the source thread on admission.
-   - `action == "message"`: copies completed turns + requires non-blank `message` (continuing or revising on another provider in read-only proposal mode).
+   - `action == "message"`: copies completed turns + state-inspection guard + requires non-blank `message` (continuing or revising on another provider in read-only proposal mode).
    - **Speculative `96 KiB` total argv preparation with `request_dedup`-first precedence:** full `--print=<prompt>` composition and byte measurement run speculatively before `BEGIN IMMEDIATE` (`assistant.json` templates are also validated for NULs and size on load), **deferring** any `404`/`409`/`422` error until `request_dedup` misses as statement 1 inside `BEGIN IMMEDIATE` — so a lost `201` replayed after proposal consumption or source-thread deletion always returns its stored `201` receipt! When `request_dedup` misses, any deferred error is raised immediately, and mutable source-thread state (`open_proposal_message_id`, `expected_attempt_id`, `resumable`, transcript tail) is re-verified inside `BEGIN IMMEDIATE` (recomputing and re-checking the `98,304` UTF-8 byte ceiling if changed). Historical `/fork` context is trimmed newest-first (`proposal_snapshot_text` is treated as mandatory untrimmed payload on `Apply`/`recover` so approved proposal targets are never truncated!); if mandatory content exceeds `98,304` UTF-8 bytes, the endpoint rolls back and returns `422 validation_error` without creating a DB row.
 
 **Configuration & custom starters (`$XDG_CONFIG_HOME/wellness/assistant.json`):**

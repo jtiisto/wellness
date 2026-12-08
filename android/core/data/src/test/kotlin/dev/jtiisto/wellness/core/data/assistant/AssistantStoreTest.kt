@@ -377,8 +377,8 @@ class AssistantStoreTest {
     // =========================================================================
 
     @Test
-    @DisplayName("SyncingPreTurn -> Posting -> 201 passes sync_note, deduplicates coachMutated per attemptId, and supports apply/retry/fork/dismiss/delete")
-    fun turnLaunchesSyncNoteCoachMutatedDeduplicationAndMutations() = runTest {
+    @DisplayName("SyncingPreTurn -> Posting -> 201 passes sync_note, requests one Coach sync per terminal attemptId, and supports apply/retry/fork/dismiss/delete")
+    fun turnLaunchesSyncNoteCoachSyncPerAttemptAndMutations() = runTest {
         val h = Harness(this)
         h.bootForeground()
 
@@ -426,22 +426,22 @@ class AssistantStoreTest {
         assertEquals(50L, h.store.state.value.selectedThreadId)
         assertEquals(50L, h.store.state.value.polledThreadId)
 
-        // Terminal poll tick with proposalOpen = true and coachMutated = false
+        // Terminal poll tick of a read-only message turn with proposalOpen = true
         coEvery { h.repo.fetchLiveThread(50L) } returns sampleThread(
             id = 50L,
             status = "completed",
             attemptId = "att-50-1",
             proposalOpen = true,
             proposalMessageId = 501L,
-            coachMutated = false,
         )
         advanceTimeBy(1_000L)
         runCurrent()
         assertNull(h.store.state.value.polledThreadId)
         assertEquals(true, h.store.state.value.viewingThread?.proposalOpen)
-        assertEquals(0, h.coachSyncCalls)
+        // Every terminal attempt requests one Coach sync, read-only message turns included.
+        assertEquals(1, h.coachSyncCalls)
 
-        // Apply proposal via sendMessage(action = ACTION_APPLY) -> terminal with coachMutated = true
+        // Apply proposal via sendMessage(action = ACTION_APPLY) -> terminal apply attempt
         coEvery { h.barrier.run() } returns null
         var capturedApplyJson: String? = null
         coEvery { h.repo.sendMessageRaw(50L, any()) } coAnswers {
@@ -453,7 +453,6 @@ class AssistantStoreTest {
             status = "completed",
             attemptId = "att-50-apply",
             action = AssistantStore.ACTION_APPLY,
-            coachMutated = true,
         )
         coEvery { h.repo.fetchLiveThread(50L) } returns mutated50
 
@@ -467,8 +466,7 @@ class AssistantStoreTest {
         runCurrent()
         assertTrue(capturedApplyJson!!.contains(""""action":"apply""""))
         assertTrue(capturedApplyJson!!.contains(""""proposal_message_id":501"""))
-        assertEquals(1, h.coachSyncCalls)
-        assertEquals(1, h.emittedEvents.count { it == AssistantEvent.CoachPlanUpdated })
+        assertEquals(2, h.coachSyncCalls)
 
         // Re-opening / re-observing the same terminal attemptId NEVER fires requestCoachSync a second time
         coEvery { h.repo.openThreadRead(50L) } returns OpenThreadReadResult.Live(mutated50.detail, mutated50.raw)
@@ -476,8 +474,7 @@ class AssistantStoreTest {
         runCurrent()
         h.store.openThread(50L)
         runCurrent()
-        assertEquals(1, h.coachSyncCalls)
-        assertEquals(1, h.emittedEvents.count { it == AssistantEvent.CoachPlanUpdated })
+        assertEquals(2, h.coachSyncCalls)
 
         // retryTurn + forkThread + dismissProposal + deleteThread
         var capturedRetryJson: String? = null
@@ -496,6 +493,7 @@ class AssistantStoreTest {
         runCurrent()
         assertTrue(capturedRetryJson!!.contains(""""expected_attempt_id":"att-50-failed""""))
         assertEquals(true, h.store.state.value.viewingThread?.proposalOpen)
+        assertEquals(3, h.coachSyncCalls)
 
         // dismissProposal sets proposalOpen = false and refreshes snapshot
         coEvery { h.repo.dismissProposal(50L, 503L) } returns DismissProposalResponseDto(proposalOpen = false)
@@ -526,6 +524,7 @@ class AssistantStoreTest {
         runCurrent()
         assertTrue(capturedForkJson!!.contains(""""provider":"claude""""))
         assertEquals(51L, h.store.state.value.selectedThreadId)
+        assertEquals(4, h.coachSyncCalls)
 
         // deleteThread(51L) tombstones, purges cache, redirects THREAD(51L) -> NEW_THREAD, and emits ThreadDeleted
         coEvery { h.repo.deleteThread(51L) } returns DeleteThreadResponseDto(deleted = true)
@@ -535,6 +534,76 @@ class AssistantStoreTest {
         assertNull(h.store.state.value.selectedThreadId)
         assertTrue(51L in h.purgedThreadIds)
         assertTrue(h.emittedEvents.contains(AssistantEvent.ThreadDeleted))
+        h.store.stopAndJoin()
+    }
+
+    @Test
+    @DisplayName("each terminal attempt requests exactly one Coach sync whatever its status, across poll, stop response, receipt and snapshot paths")
+    fun terminalAttemptRequestsOneCoachSyncAcrossAllObservationPaths() = runTest {
+        val h = Harness(this)
+        h.bootForeground()
+        assertEquals(0, h.coachSyncCalls)
+
+        // 1. A failed message turn observed by the live poll requests one sync.
+        coEvery { h.repo.createThreadRaw(any()) } returns sampleAdmission(threadId = 300L, attemptId = "att-300")
+        coEvery { h.repo.fetchLiveThread(300L) } returns sampleThread(id = 300L, status = "running", attemptId = "att-300")
+        h.store.startThread(message = "Check 2030-01-20")
+        runCurrent()
+        assertEquals("att-300", h.store.state.value.polledAttemptId)
+        assertEquals(0, h.coachSyncCalls)
+
+        val failed300 = sampleThread(
+            id = 300L,
+            status = "failed",
+            attemptId = "att-300",
+            errorMessage = "Synthetic failure",
+        )
+        coEvery { h.repo.fetchLiveThread(300L) } returns failed300
+        advanceTimeBy(1_000L)
+        runCurrent()
+        assertNull(h.store.state.value.polledThreadId)
+        assertEquals(1, h.coachSyncCalls)
+
+        // Seeing "att-300" again via a stop response, its receipt, and a re-opened snapshot never syncs again.
+        coEvery { h.repo.stopTurn(300L, "att-300") } returns StopTurnResponseDto("failed", "att-300")
+        coEvery { h.repo.fetchAttemptReceipt("att-300") } returns sampleReceipt("att-300", 300L, "failed")
+        h.store.stopTurn(300L, "att-300")
+        runCurrent()
+        coVerify(exactly = 1) { h.repo.stopTurn(300L, "att-300") }
+        coEvery { h.repo.openThreadRead(300L) } returns OpenThreadReadResult.Live(failed300.detail, failed300.raw)
+        h.store.openHistory()
+        runCurrent()
+        h.store.openThread(300L)
+        runCurrent()
+        assertEquals("failed", h.store.state.value.viewingThread?.status)
+        assertEquals(1, h.coachSyncCalls)
+
+        // 2. A cancelled turn first observed through the stop response requests one sync.
+        coEvery { h.repo.createThreadRaw(any()) } returns sampleAdmission(threadId = 301L, attemptId = "att-301")
+        coEvery { h.repo.fetchLiveThread(301L) } returns sampleThread(id = 301L, status = "running", attemptId = "att-301")
+        h.store.startThread(message = "Check 2030-01-21")
+        runCurrent()
+        assertEquals("att-301", h.store.state.value.polledAttemptId)
+
+        val cancelled301 = sampleThread(id = 301L, status = "cancelled", attemptId = "att-301")
+        coEvery { h.repo.stopTurn(301L, "att-301") } returns StopTurnResponseDto("cancelled", "att-301")
+        coEvery { h.repo.fetchAttemptReceipt("att-301") } returns sampleReceipt("att-301", 301L, "cancelled")
+        coEvery { h.repo.fetchLiveThread(301L) } returns cancelled301
+        h.store.stopTurn(301L, "att-301")
+        runCurrent()
+        assertNull(h.store.state.value.polledThreadId)
+        assertEquals(2, h.coachSyncCalls)
+
+        // Re-opening the cancelled thread and further poll time do not sync "att-301" again.
+        coEvery { h.repo.openThreadRead(301L) } returns OpenThreadReadResult.Live(cancelled301.detail, cancelled301.raw)
+        h.store.openHistory()
+        runCurrent()
+        h.store.openThread(301L)
+        runCurrent()
+        advanceTimeBy(5_000L)
+        runCurrent()
+        assertEquals(2, h.coachSyncCalls)
+        assertTrue(h.emittedEvents.none { it.message.contains("plan", ignoreCase = true) })
         h.store.stopAndJoin()
     }
 
@@ -759,7 +828,6 @@ class AssistantStoreTest {
             attemptId = "att-70",
             threadId = 70L,
             status = "completed",
-            coachMutated = true,
         )
 
         h.store.startThread(message = "Replayed turn on deleted thread")
@@ -781,7 +849,6 @@ class AssistantStoreTest {
         coVerify(exactly = 0) { h.repo.fetchLiveThread(70L) }
         coVerify(exactly = 1) { h.repo.fetchAttemptReceipt("att-70") }
         assertEquals(1, h.coachSyncCalls)
-        assertTrue(h.emittedEvents.contains(AssistantEvent.CoachPlanUpdated))
         h.store.stopAndJoin()
     }
 
@@ -807,7 +874,6 @@ class AssistantStoreTest {
             attemptId = "att-100",
             threadId = 100L,
             status = "completed",
-            coachMutated = false,
         )
         coEvery { h.repo.fetchLiveThread(200L) } returns sampleThread(id = 200L, status = "running", attemptId = "att-200")
         val refreshAGate = CompletableDeferred<FetchedAssistantThread>()
@@ -853,7 +919,7 @@ class AssistantStoreTest {
 
         // Now move poll 201L -> 202L on foreground while C (300L) remains selected -> C refreshes again!
         coEvery { h.repo.active() } returns sampleActiveTurn(threadId = 202L, attemptId = "att-202")
-        coEvery { h.repo.fetchAttemptReceipt("att-201") } returns sampleReceipt("att-201", 201L, "completed", false)
+        coEvery { h.repo.fetchAttemptReceipt("att-201") } returns sampleReceipt("att-201", 201L, "completed")
         coEvery { h.repo.fetchLiveThread(202L) } returns sampleThread(id = 202L, status = "completed", attemptId = "att-202")
         val freshC2 = sampleThread(id = 300L, status = "completed", attemptId = "att-300", responseMarkdown = "Fresh C v2")
         coEvery { h.repo.fetchLiveThread(300L) } returns freshC2
@@ -910,7 +976,7 @@ class AssistantStoreTest {
 
             // Same-attempt recheckActivePoll() restarts generation 2 on (80L, "att-80"), which reconciles & adopts "att-80-next"!
             gen2ReconcileRelease.complete(
-                sampleReceipt(attemptId = "att-80", threadId = 80L, status = "cancelled", coachMutated = false),
+                sampleReceipt(attemptId = "att-80", threadId = 80L, status = "cancelled"),
             )
             h.store.recheckActivePoll()
             runCurrent()
@@ -920,7 +986,7 @@ class AssistantStoreTest {
 
             // Release old generation 1's reconcileAttemptById: old gen sees tuple != (80L, "att-80", gen1) and leaves gen 2 intact!
             gen1ReconcileRelease.complete(
-                sampleReceipt(attemptId = "att-80", threadId = 80L, status = "cancelled", coachMutated = false),
+                sampleReceipt(attemptId = "att-80", threadId = 80L, status = "cancelled"),
             )
             runCurrent()
 
@@ -935,8 +1001,8 @@ class AssistantStoreTest {
             assertNull(h.store.state.value.polledThreadId)
             assertNull(h.store.state.value.activeStub)
         } finally {
-            gen1ReconcileRelease.complete(sampleReceipt("att-80", 80L, "cancelled", false))
-            gen2ReconcileRelease.complete(sampleReceipt("att-80", 80L, "cancelled", false))
+            gen1ReconcileRelease.complete(sampleReceipt("att-80", 80L, "cancelled"))
+            gen2ReconcileRelease.complete(sampleReceipt("att-80", 80L, "cancelled"))
             h.store.stopAndJoin()
         }
     }
@@ -952,6 +1018,8 @@ class AssistantStoreTest {
         coEvery { h.repo.openThreadRead(85L) } returns OpenThreadReadResult.Live(initial85.detail, initial85.raw)
         h.store.openThread(85L)
         runCurrent()
+        // Observing the terminal "att-85-old" requests its one Coach sync.
+        assertEquals(1, h.coachSyncCalls)
 
         val delayed404Gate = CompletableDeferred<DismissProposalResponseDto>()
         coEvery { h.repo.dismissProposal(85L, 850L) } coAnswers { delayed404Gate.await() }
@@ -972,7 +1040,6 @@ class AssistantStoreTest {
             attemptId = "att-85-new",
             threadId = 85L,
             status = "cancelled",
-            coachMutated = true,
         )
         delayed404Gate.completeExceptionally(
             httpError(status = 404, errorCode = AssistantHttpException.ERROR_THREAD_NOT_FOUND, detail = "Deleted"),
@@ -985,7 +1052,8 @@ class AssistantStoreTest {
         assertEquals(AssistantView.NEW_THREAD, h.store.state.value.view)
         assertNull(h.store.state.value.selectedThreadId)
         coVerify(exactly = 1) { h.repo.fetchAttemptReceipt("att-85-new") }
-        assertEquals(1, h.coachSyncCalls)
+        // The reconciled terminal "att-85-new" requests its own Coach sync.
+        assertEquals(2, h.coachSyncCalls)
 
         // Conversely, typed 404 for A = 86L while unrelated poll B = 200L is active preserves B completely!
         coEvery { h.repo.createThreadRaw(any()) } returns sampleAdmission(threadId = 200L, attemptId = "att-200")
@@ -1076,6 +1144,8 @@ class AssistantStoreTest {
         h.store.openThread(110L)
         runCurrent()
         assertEquals(110L, h.store.state.value.selectedThreadId)
+        // Observing the terminal "att-110-0" requests its one Coach sync.
+        assertEquals(1, h.coachSyncCalls)
 
         // Start sendMessage on A (110L), holding its 201 while B (220L) becomes the active poll
         val delayedA201 = CompletableDeferred<TurnAdmissionResponseDto>()
@@ -1101,7 +1171,6 @@ class AssistantStoreTest {
             attemptId = "att-110-1",
             threadId = 110L,
             status = "completed",
-            coachMutated = true,
         )
 
         delayedA201.complete(sampleAdmission(threadId = 110L, attemptId = "att-110-1"))
@@ -1110,7 +1179,8 @@ class AssistantStoreTest {
         assertTrue(110L in h.purgedThreadIds)
         assertEquals(AssistantView.NEW_THREAD, h.store.state.value.view)
         assertNull(h.store.state.value.selectedThreadId)
-        assertEquals(1, h.coachSyncCalls)
+        // The reconciled terminal "att-110-1" requests its own Coach sync.
+        assertEquals(2, h.coachSyncCalls)
         assertTrue(h.emittedEvents.contains(AssistantEvent.ThreadDeletedRemotely))
         // Poll B (220L) and B's activeStub remain completely intact:
         assertEquals(220L, h.store.state.value.polledThreadId)
@@ -1139,13 +1209,12 @@ class AssistantStoreTest {
         assertEquals("att-225", h.store.state.value.polledAttemptId)
 
         // Historical A (115L) already finished on the server when its delayed 201 arrives
-        val terminalA = sampleThread(id = 115L, status = "completed", attemptId = "att-115", coachMutated = true)
+        val terminalA = sampleThread(id = 115L, status = "completed", attemptId = "att-115")
         coEvery { h.repo.fetchLiveThread(115L) } returns terminalA
         coEvery { h.repo.fetchAttemptReceipt("att-115") } returns sampleReceipt(
             attemptId = "att-115",
             threadId = 115L,
             status = "completed",
-            coachMutated = true,
         )
 
         delayedHistorical201.complete(sampleAdmission(threadId = 115L, attemptId = "att-115"))
@@ -1232,8 +1301,8 @@ class AssistantStoreTest {
         h.store.startThread(message = "Turn to stop")
         runCurrent()
 
-        coEvery { h.repo.stopTurn(135L, "att-135-old") } returns StopTurnResponseDto("cancelled", "att-135-old", false)
-        coEvery { h.repo.fetchAttemptReceipt("att-135-old") } returns sampleReceipt("att-135-old", 135L, "cancelled", false)
+        coEvery { h.repo.stopTurn(135L, "att-135-old") } returns StopTurnResponseDto("cancelled", "att-135-old")
+        coEvery { h.repo.fetchAttemptReceipt("att-135-old") } returns sampleReceipt("att-135-old", 135L, "cancelled")
         val staleStopRefreshGate = CompletableDeferred<FetchedAssistantThread>()
         coEvery { h.repo.fetchLiveThread(135L) } coAnswers { staleStopRefreshGate.await() }
 
@@ -1289,6 +1358,8 @@ class AssistantStoreTest {
         runCurrent()
         assertNull(h.store.state.value.polledThreadId)
         assertFalse(h.store.state.value.isStalledPoll)
+        // B's terminal "att-240" requests its one Coach sync.
+        assertEquals(1, h.coachSyncCalls)
 
         // Advance past unresolvedRecoveryJob's 25_000ms timeout window -> sets isStalledPoll = true!
         advanceTimeBy(30_000L)
@@ -1302,7 +1373,6 @@ class AssistantStoreTest {
             id = 140L,
             status = "completed",
             attemptId = "att-140",
-            coachMutated = true,
             responseMarkdown = "Recovered A",
         )
         coEvery { h.repo.active() } returns null
@@ -1310,7 +1380,6 @@ class AssistantStoreTest {
             attemptId = "att-140",
             threadId = 140L,
             status = "completed",
-            coachMutated = true,
         )
         coEvery { h.repo.fetchLiveThread(140L) } returns completed140
 
@@ -1318,7 +1387,8 @@ class AssistantStoreTest {
         runCurrent()
 
         assertFalse(h.store.state.value.isStalledPoll)
-        assertEquals(1, h.coachSyncCalls)
+        // The recovered terminal "att-140" requests its own Coach sync.
+        assertEquals(2, h.coachSyncCalls)
         assertEquals("Recovered A", h.store.state.value.viewingThread?.messages?.last()?.responseMarkdown)
         assertFalse(h.store.state.value.viewingIsStaleCache)
         h.store.stopAndJoin()
@@ -1372,9 +1442,9 @@ class AssistantStoreTest {
             attemptId = "att-150",
             errorMessage = "Stopped by user",
         )
-        coEvery { h.repo.fetchAttemptReceipt("att-150") } returns sampleReceipt("att-150", 150L, "cancelled", false)
+        coEvery { h.repo.fetchAttemptReceipt("att-150") } returns sampleReceipt("att-150", 150L, "cancelled")
         coEvery { h.repo.fetchLiveThread(150L) } returns postStopCancelled
-        stopMutationGate.complete(StopTurnResponseDto("cancelled", "att-150", false))
+        stopMutationGate.complete(StopTurnResponseDto("cancelled", "att-150"))
         runCurrent()
 
         assertEquals("cancelled", h.store.state.value.viewingThread?.status)
@@ -1445,7 +1515,7 @@ class AssistantStoreTest {
 
         val stop200Gate = CompletableDeferred<StopTurnResponseDto>()
         coEvery { h.repo.stopTurn(160L, "att-160") } coAnswers { stop200Gate.await() }
-        coEvery { h.repo.fetchAttemptReceipt("att-160") } returns sampleReceipt("att-160", 160L, "cancelled", true)
+        coEvery { h.repo.fetchAttemptReceipt("att-160") } returns sampleReceipt("att-160", 160L, "cancelled")
         h.stubHistory(listOf(sampleSummary(id = 160L, status = "cancelled")))
 
         h.store.stopTurn(160L, "att-160")
@@ -1453,9 +1523,9 @@ class AssistantStoreTest {
         h.store.openHistory()
         runCurrent()
 
-        val cancelled160 = sampleThread(id = 160L, status = "cancelled", attemptId = "att-160", coachMutated = true)
+        val cancelled160 = sampleThread(id = 160L, status = "cancelled", attemptId = "att-160")
         coEvery { h.repo.fetchLiveThread(160L) } returns cancelled160
-        stop200Gate.complete(StopTurnResponseDto("cancelled", "att-160", true))
+        stop200Gate.complete(StopTurnResponseDto("cancelled", "att-160"))
         runCurrent()
 
         assertNull(h.store.state.value.polledThreadId)
@@ -1475,7 +1545,7 @@ class AssistantStoreTest {
             errorCode = AssistantHttpException.ERROR_THREAD_NOT_FOUND,
             detail = "Not found",
         )
-        coEvery { h.repo.fetchAttemptReceipt("att-161") } returns sampleReceipt("att-161", 161L, "cancelled", false)
+        coEvery { h.repo.fetchAttemptReceipt("att-161") } returns sampleReceipt("att-161", 161L, "cancelled")
         h.store.stopTurn(161L, "att-161")
         runCurrent()
 
@@ -1484,6 +1554,8 @@ class AssistantStoreTest {
         assertNull(h.store.state.value.activeStub)
         assertTrue(161L in h.purgedThreadIds)
         coVerify(exactly = 1) { h.repo.fetchAttemptReceipt("att-161") }
+        // The cancelled "att-161" requests its own Coach sync like any terminal attempt.
+        assertEquals(2, h.coachSyncCalls)
 
         // 3a. 409 stop_in_progress Case 1: matching poll active -> keeps poll alive, clears isStalledPoll, restarts tick 0
         coEvery { h.repo.createThreadRaw(any()) } returns sampleAdmission(threadId = 162L, attemptId = "att-162")
@@ -1533,7 +1605,7 @@ class AssistantStoreTest {
             errorCode = AssistantHttpException.ERROR_STOP_IN_PROGRESS,
             detail = "Stop in progress",
         )
-        coEvery { h.repo.fetchAttemptReceipt("att-164") } returns sampleReceipt("att-164", 164L, "cancelled", true)
+        coEvery { h.repo.fetchAttemptReceipt("att-164") } returns sampleReceipt("att-164", 164L, "cancelled")
         coEvery { h.repo.fetchLiveThread(164L) } returns sampleThread(id = 164L, status = "cancelled", attemptId = "att-164")
         h.coachSyncCalls = 0
 
@@ -1727,7 +1799,7 @@ class AssistantStoreTest {
     }
 
     @Test
-    @DisplayName("deleteThread 200 reconciles released apply attempt, 409 busy -> detail 503 wakes unresolvedRecoveryJob, and stopTurn 200 preserves coachMutated even on receipt 503")
+    @DisplayName("deleteThread 200 reconciles released apply attempt, 409 busy -> detail 503 wakes unresolvedRecoveryJob, and stopTurn 200 requests the Coach sync even on receipt 503")
     fun deleteReconcilesReleasedAttemptBusy503WakesRecoveryAndStop200ConsumesResponseOutcome() = runTest {
         val h = Harness(this)
         h.bootForeground()
@@ -1740,7 +1812,6 @@ class AssistantStoreTest {
             attemptId = "att-201-apply",
             threadId = 201L,
             status = "completed",
-            coachMutated = true,
         )
 
         h.store.startThread(message = "Apply and delete")
@@ -1753,7 +1824,6 @@ class AssistantStoreTest {
         assertNull(h.store.state.value.polledThreadId)
         assertNull(h.store.state.value.activeStub)
         assertEquals(1, h.coachSyncCalls, "deleteThread 200 must reconcile released apply attempt")
-        assertTrue(h.emittedEvents.contains(AssistantEvent.CoachPlanUpdated))
         assertTrue(h.emittedEvents.contains(AssistantEvent.ThreadDeleted))
 
         // 2. 409 busy followed by detail 503 wakes unresolvedRecoveryJob and settles via receipt without lifecycle flip!
@@ -1773,7 +1843,7 @@ class AssistantStoreTest {
             if (receiptTries == 1) {
                 throw httpError(status = 503, errorCode = null, detail = "Receipt 503")
             }
-            sampleReceipt(attemptId = "att-202-remote", threadId = 202L, status = "completed", coachMutated = true)
+            sampleReceipt(attemptId = "att-202-remote", threadId = 202L, status = "completed")
         }
 
         h.store.startThread(message = "Trigger busy")
@@ -1785,7 +1855,7 @@ class AssistantStoreTest {
         runCurrent()
         assertEquals(1, h.coachSyncCalls, "unresolvedRecoveryJob must settle 409 busy attempt after detail 503")
 
-        // 3. stopTurn 200 consumes StopTurnResponseDto.coachMutated = true even if subsequent receipt GET fails!
+        // 3. stopTurn 200 requests the Coach sync from the terminal StopTurnResponseDto even if the receipt GET fails!
         h.coachSyncCalls = 0
         coEvery { h.repo.createThreadRaw(any()) } returns sampleAdmission(threadId = 203L, attemptId = "att-203-stop")
         coEvery { h.repo.fetchLiveThread(203L) } returns sampleThread(id = 203L, status = "running", attemptId = "att-203-stop")
@@ -1795,7 +1865,6 @@ class AssistantStoreTest {
         coEvery { h.repo.stopTurn(203L, "att-203-stop") } returns StopTurnResponseDto(
             status = "cancelled",
             attemptId = "att-203-stop",
-            coachMutated = true,
         )
         coEvery { h.repo.fetchAttemptReceipt("att-203-stop") } throws httpError(status = 503, errorCode = null, detail = "Receipt offline")
         coEvery { h.repo.fetchLiveThread(203L) } throws httpError(status = 503, errorCode = null, detail = "Detail offline")
@@ -1803,7 +1872,7 @@ class AssistantStoreTest {
         h.store.stopTurn(203L, "att-203-stop")
         runCurrent()
 
-        assertEquals(1, h.coachSyncCalls, "stopTurn 200 must record coachMutated from StopTurnResponseDto immediately")
+        assertEquals(1, h.coachSyncCalls, "stopTurn 200 must request the Coach sync from StopTurnResponseDto immediately")
         assertNull(h.store.state.value.polledThreadId)
         assertNull(h.store.state.value.activeStub)
         h.store.stopAndJoin()
@@ -1931,7 +2000,7 @@ class AssistantStoreTest {
                     sampleThread(id = 220L, status = "running", attemptId = "att-220-1")
                 }
             }
-            coEvery { h2.repo.fetchAttemptReceipt("att-220-1") } returns sampleReceipt("att-220-1", 220L, "cancelled", false)
+            coEvery { h2.repo.fetchAttemptReceipt("att-220-1") } returns sampleReceipt("att-220-1", 220L, "cancelled")
 
             h2.store.startThread(message = "Start 220")
             runCurrent()
@@ -2033,8 +2102,8 @@ class AssistantStoreTest {
 
         val postStopFetchAGate = CompletableDeferred<FetchedAssistantThread>()
         try {
-            coEvery { h2.repo.stopTurn(310L, "att-310") } returns StopTurnResponseDto("cancelled", "att-310", false)
-            coEvery { h2.repo.fetchAttemptReceipt("att-310") } returns sampleReceipt("att-310", 310L, "cancelled", false)
+            coEvery { h2.repo.stopTurn(310L, "att-310") } returns StopTurnResponseDto("cancelled", "att-310")
+            coEvery { h2.repo.fetchAttemptReceipt("att-310") } returns sampleReceipt("att-310", 310L, "cancelled")
             coEvery { h2.repo.fetchLiveThread(310L) } coAnswers { postStopFetchAGate.await() }
 
             h2.store.stopTurn(310L, "att-310")
@@ -2345,14 +2414,12 @@ private fun sampleReceipt(
     attemptId: String,
     threadId: Long,
     status: String,
-    coachMutated: Boolean,
     messageId: Long = threadId * 10 + 1,
 ) = AttemptReceiptDto(
     attemptId = attemptId,
     threadId = threadId,
     messageId = messageId,
     status = status,
-    coachMutated = coachMutated,
 )
 
 private fun sampleSummary(
@@ -2360,7 +2427,6 @@ private fun sampleSummary(
     status: String = "completed",
     provider: String = "agy",
     proposalOpen: Boolean = false,
-    coachMutated: Boolean = false,
 ) = ThreadSummaryDto(
     id = id,
     title = "Thread $id",
@@ -2370,7 +2436,6 @@ private fun sampleSummary(
     resumable = true,
     proposalOpen = proposalOpen,
     proposalMessageId = if (proposalOpen) id * 10 + 1 else null,
-    coachMutated = coachMutated,
     createdAt = "2030-01-15T09:00:00Z",
     updatedAt = "2030-01-15T09:05:00Z",
 )
@@ -2382,7 +2447,6 @@ private fun sampleThread(
     action: String = AssistantStore.ACTION_MESSAGE,
     proposalOpen: Boolean = false,
     proposalMessageId: Long? = null,
-    coachMutated: Boolean = false,
     responseMarkdown: String? = if (TurnStatus.fromWire(status).isTerminal) "Synthetic response" else null,
     progressStep: String? = if (!TurnStatus.fromWire(status).isTerminal) "Thinking…" else null,
     errorMessage: String? = null,
@@ -2398,7 +2462,6 @@ private fun sampleThread(
         resumable = true,
         proposalOpen = proposalOpen,
         proposalMessageId = if (proposalOpen) msgId else null,
-        coachMutated = coachMutated,
         createdAt = "2030-01-15T09:00:00Z",
         updatedAt = "2030-01-15T09:05:00Z",
         messages = listOf(
@@ -2411,7 +2474,6 @@ private fun sampleThread(
                 attemptId = attemptId,
                 attemptNum = 1,
                 status = "completed",
-                coachMutated = false,
                 createdAt = "2030-01-15T09:00:00Z",
                 startedAt = "2030-01-15T09:00:00Z",
                 completedAt = "2030-01-15T09:00:00Z",
@@ -2427,7 +2489,6 @@ private fun sampleThread(
                 attemptNum = 1,
                 status = status,
                 progressStep = progressStep,
-                coachMutated = coachMutated,
                 errorMessage = errorMessage,
                 createdAt = "2030-01-15T09:00:00Z",
                 startedAt = "2030-01-15T09:00:00Z",

@@ -1,6 +1,6 @@
 """Unit tests for Assistant configuration, starters, CLI adapters, two-phase `agy`
 markdown sync-back, NDJSON stream parsers, CommonMark `[proposal]` AST stripping,
-prompt contracts, 5-table Coach plan SHA-256 digest, and shared golden fixtures.
+prompt contracts, and shared golden fixtures.
 """
 from __future__ import annotations
 
@@ -19,7 +19,6 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from modules import coach as coach_module
 from modules.assistant import (
     AttemptState,
     CreateThreadRequest,
@@ -63,14 +62,9 @@ from modules.assistant_config import (
     serialize_config_for_wire,
     serialize_starters_for_wire,
 )
-from modules.assistant_db import (
-    EMPTY_COACH_PLAN_DIGEST,
-    compute_coach_plan_digest,
-    init_assistant_db,
-)
+from modules.assistant_db import init_assistant_db
 from modules.assistant_starters import BUILTIN_STARTERS, merge_starters, serialize_starter_for_wire
-from modules.db import DbAccessor, immediate_transaction
-from seeds import seed_coach_plan, seed_extra_session
+from modules.db import immediate_transaction
 
 ASSISTANT_TEST_DIR = Path(__file__).resolve().parents[1]
 GOLDEN_DIR = ASSISTANT_TEST_DIR / "golden"
@@ -1107,13 +1101,12 @@ class TestPromptComposition:
         clock_line = "2030-01-15 (Tuesday) 10:40 UTC"
         snapshot = "<approved_proposal_snapshot>\nMove 2030-01-16 to 2030-01-18\n</approved_proposal_snapshot>"
 
-        # Turn 1 (ordinal=1), message, unmutated -> NO state_inspection_guard
+        # Plain Turn 1 (ordinal=1, not a fork), message -> NO state_inspection_guard
         p_t1_clean = compose_retry_prompt(
             original_prompt_sent="Original Turn 1 prompt",
             user_display_text="Hello",
             action="message",
             ordinal=1,
-            thread_coach_mutated=False,
             proposal_snapshot_text=None,
             clock_line=clock_line,
             sync_note=None,
@@ -1126,7 +1119,6 @@ class TestPromptComposition:
             user_display_text="Apply proposed changes",
             action="apply",
             ordinal=1,
-            thread_coach_mutated=False,
             proposal_snapshot_text=snapshot,
             clock_line=clock_line,
             sync_note="Retry sync note",
@@ -1135,18 +1127,33 @@ class TestPromptComposition:
         assert snapshot in p_apply
         assert "Client sync note: Retry sync note" in p_apply
 
-        # Rule 2: thread_coach_mutated == True -> ALWAYS injects guard
-        p_mutated = compose_retry_prompt(
-            original_prompt_sent="Original Turn 1 prompt",
+        # Rule 2: a fork's Turn 1 retry (message) -> injects guard whenever stored prior
+        # pairs are supplied, including an empty list.
+        p_fork_t1 = compose_retry_prompt(
+            original_prompt_sent="Original fork Turn 1 prompt",
             user_display_text="Hello",
             action="message",
             ordinal=1,
-            thread_coach_mutated=True,
             proposal_snapshot_text=None,
             clock_line=clock_line,
             sync_note=None,
+            canonical_intent_body="Hello",
+            canonical_prior_pairs=[("u0", "a0")],
         )
-        assert STATE_INSPECTION_GUARD in p_mutated
+        assert STATE_INSPECTION_GUARD in p_fork_t1
+        assert "<prior_conversation>" in p_fork_t1
+        p_fork_t1_empty = compose_retry_prompt(
+            original_prompt_sent="Original fork Turn 1 prompt",
+            user_display_text="Hello",
+            action="message",
+            ordinal=1,
+            proposal_snapshot_text=None,
+            clock_line=clock_line,
+            sync_note=None,
+            canonical_intent_body="Hello",
+            canonical_prior_pairs=[],
+        )
+        assert STATE_INSPECTION_GUARD in p_fork_t1_empty
 
         # Rule 3: ordinal >= 3 (Turn 2+) -> ALWAYS injects guard
         p_turn2 = compose_retry_prompt(
@@ -1154,12 +1161,68 @@ class TestPromptComposition:
             user_display_text="Followup",
             action="message",
             ordinal=3,
-            thread_coach_mutated=False,
             proposal_snapshot_text=None,
             clock_line=clock_line,
             sync_note=None,
         )
         assert STATE_INSPECTION_GUARD in p_turn2
+
+    @pytest.mark.parametrize("fork_action", ["message", "apply", "recover"])
+    def test_fork_prompt_always_carries_state_inspection_guard(self, fork_action):
+        clock_line = "2030-01-15 (Tuesday) 10:42 UTC"
+        _, _, _, composed = compose_fork_prompt(
+            source_title="Source",
+            completed_pairs=[("u0", "a0")],
+            action=fork_action,
+            local_date="2030-01-15",
+            clock_line=clock_line,
+            sync_note=None,
+            user_message="Continue" if fork_action == "message" else None,
+            proposal_snapshot_text=None,
+            failed_user_display_text="Check 2030-01-16" if fork_action == "recover" else None,
+            failed_turn_action="message" if fork_action == "recover" else None,
+        )
+        assert composed.count(STATE_INSPECTION_GUARD) == 1
+
+    def test_retry_of_fork_turn1_without_stored_pairs_carries_no_guard(self):
+        clock_line = "2030-01-15 (Tuesday) 10:44 UTC"
+        _, _, disp, fork_prompt = compose_fork_prompt(
+            source_title="Source",
+            completed_pairs=[("u0", "a0")],
+            action="message",
+            local_date="2030-01-15",
+            clock_line=clock_line,
+            sync_note=None,
+            user_message="Continue",
+            proposal_snapshot_text=None,
+        )
+        retry = compose_retry_prompt(
+            original_prompt_sent=fork_prompt,
+            user_display_text=disp,
+            action="message",
+            ordinal=1,
+            proposal_snapshot_text=None,
+            clock_line="2030-01-15 (Tuesday) 11:00 UTC",
+            sync_note=None,
+        )
+        # Only stored pairs (`canonical_prior_pairs is not None`) mark a fork's Turn 1 for
+        # the guard rule; the prompt-text fallback still re-packs the prior conversation.
+        assert STATE_INSPECTION_GUARD not in retry
+        assert "<prior_conversation>" in retry
+
+    def test_plain_turn1_retry_with_literal_prior_conversation_marker_carries_no_guard(self):
+        retry = compose_retry_prompt(
+            original_prompt_sent="Please read this:\n<prior_conversation>\nnot a real fork",
+            user_display_text="Please read this:\n<prior_conversation>\nnot a real fork",
+            action="message",
+            ordinal=1,
+            proposal_snapshot_text=None,
+            clock_line="2030-01-15 (Tuesday) 11:05 UTC",
+            sync_note=None,
+            canonical_prior_pairs=None,
+        )
+        assert "<state_inspection_guard>" not in retry
+        assert STATE_INSPECTION_GUARD not in retry
 
     def test_compose_fork_prompt_newest_first_trimming_preserves_mandatory_snapshot(self):
         local_date = "2030-01-15"
@@ -1237,6 +1300,7 @@ class TestPromptComposition:
         assert rec_m_act == "message"
         assert rec_m_disp == "Check 2030-01-16"
         assert "<prior_conversation>" not in rec_m_prompt
+        assert STATE_INSPECTION_GUARD in rec_m_prompt
 
         _, msg_act, msg_disp, msg_prompt = compose_fork_prompt(
             source_title="Source",
@@ -1247,7 +1311,6 @@ class TestPromptComposition:
             sync_note=None,
             user_message="Continue in read-only mode",
             proposal_snapshot_text=None,
-            source_coach_mutated=True,
         )
         assert msg_act == "message"
         assert msg_disp == "Continue in read-only mode"
@@ -1278,122 +1341,6 @@ class TestPromptComposition:
                 user_message=None,
                 proposal_snapshot_text=oversized_snapshot,
             )
-
-
-# ==================== 7. 5-Table SHA-256 Coach Plan Digest ====================
-
-
-@pytest.mark.unit
-class TestCoachPlanDigest:
-    def test_absent_empty_populated_edits_tombstones_and_ignored_logs(self, tmp_path):
-        coach_db = tmp_path / "coach.db"
-
-        # 1. absent -> absent (unmutated)
-        d_absent_1, ok1 = compute_coach_plan_digest(coach_db)
-        d_absent_2, ok2 = compute_coach_plan_digest(coach_db)
-        assert (d_absent_1, ok1) == (EMPTY_COACH_PLAN_DIGEST, True)
-        assert d_absent_1 == d_absent_2
-
-        # 2. absent -> empty initialized schema (unmutated!)
-        acc = DbAccessor(coach_db, foreign_keys=True)
-        coach_module.init_database(acc)
-        d_empty, ok_empty = compute_coach_plan_digest(coach_db)
-        assert (d_empty, ok_empty) == (EMPTY_COACH_PLAN_DIGEST, True)
-        assert d_empty == d_absent_1
-
-        # 3. absent/empty -> populated (mutated)
-        with acc.get_db() as conn:
-            seed_info = seed_coach_plan(
-                conn,
-                today="2030-01-16",
-                now="2030-01-15T18:30:00.000000Z",
-            )
-            conn.commit()
-        d_pop, ok_pop = compute_coach_plan_digest(coach_db)
-        assert ok_pop is True
-        assert d_pop != EMPTY_COACH_PLAN_DIGEST
-        assert len(d_pop) == 64
-
-        # 4. Single-column text edit on planned_exercises changes digest
-        with acc.get_db() as conn:
-            conn.execute(
-                "UPDATE planned_exercises SET guidance_note = 'Tempo 4-1-1' WHERE exercise_key = 'ex_1'"
-            )
-            conn.commit()
-        d_edited, ok_ed = compute_coach_plan_digest(coach_db)
-        assert ok_ed is True and d_edited != d_pop
-
-        # 5. Single-column edit on checklist_items changes digest
-        with acc.get_db() as conn:
-            conn.execute("UPDATE checklist_items SET item_text = 'Cat-Cow x12' WHERE position = 0")
-            conn.commit()
-        d_chk, _ = compute_coach_plan_digest(coach_db)
-        assert d_chk != d_edited
-
-        # 6. deleted_plans tombstone insert & edit change digest
-        with acc.get_db() as conn:
-            conn.execute(
-                "INSERT INTO deleted_plans (date, deleted_at) VALUES ('2030-01-20', '2030-01-15T18:35:00Z')"
-            )
-            conn.commit()
-        d_tomb1, _ = compute_coach_plan_digest(coach_db)
-        assert d_tomb1 != d_chk
-
-        with acc.get_db() as conn:
-            conn.execute(
-                "UPDATE deleted_plans SET deleted_at = '2030-01-15T18:36:00Z' WHERE date = '2030-01-20'"
-            )
-            conn.commit()
-        d_tomb2, _ = compute_coach_plan_digest(coach_db)
-        assert d_tomb2 != d_tomb1
-
-        # 7. workout_session_logs, exercise_logs, set_logs, checklist_log_items are IGNORED!
-        with acc.get_db() as conn:
-            seed_extra_session(
-                conn,
-                date="2030-01-15",
-                now="2030-01-15T18:37:00.000000Z",
-            )
-            cur = conn.cursor()
-            cur.execute(
-                """
-                INSERT INTO workout_session_logs
-                    (session_id, date, general_notes, last_modified, modified_by)
-                VALUES (?, '2030-01-16', 'Felt strong', '2030-01-15T18:37:00Z', 'android')
-                """,
-                (seed_info["session_id"],),
-            )
-            slog_id = cur.lastrowid
-            cur.execute(
-                """
-                INSERT INTO exercise_logs
-                    (session_log_id, exercise_key, user_note, last_modified)
-                VALUES (?, 'ex_1', 'Smooth reps', '2030-01-15T18:37:00Z')
-                """,
-                (slog_id,),
-            )
-            elog_id = cur.lastrowid
-            cur.execute(
-                """
-                INSERT INTO set_logs (exercise_log_id, set_num, weight, reps, completed)
-                VALUES (?, 1, 53.0, 10, 1)
-                """,
-                (elog_id,),
-            )
-            cur.execute(
-                "INSERT INTO checklist_log_items (exercise_log_id, item_text) VALUES (?, 'Cat-Cow x12')",
-                (elog_id,),
-            )
-            conn.commit()
-
-        d_after_logs, ok_logs = compute_coach_plan_digest(coach_db)
-        assert ok_logs is True
-        assert d_after_logs == d_tomb2
-
-        # 8. Corrupt file biases conservatively to ("READ_ERROR", False)
-        corrupt_db = tmp_path / "corrupt_coach.db"
-        corrupt_db.write_bytes(b"not a valid sqlite3 file header")
-        assert compute_coach_plan_digest(corrupt_db) == ("READ_ERROR", False)
 
 
 # ==================== 8. Golden Wire Contract Verification ====================
@@ -1548,16 +1495,16 @@ class TestGoldenWireContract:
                     """
                     INSERT INTO threads
                         (id, title, provider, model, provider_session_id, starter_id,
-                         forked_from_id, open_proposal_message_id, coach_mutated,
+                         forked_from_id, open_proposal_message_id,
                          created_at, updated_at)
                     VALUES
                         (7, 'Move workout: Move 2030-01-16 strength session to 2030-01-18',
                          'codex', NULL, 'sid-codex-7', 'move_workout',
-                         NULL, 12, 0,
+                         NULL, 12,
                          '2030-01-15T18:30:00.123456Z', '2030-01-15T18:31:05.654321Z'),
                         (8, 'Move workout: Move 2030-01-16 strength session to 2030-01-18',
                          'claude', 'sonnet', 'sid-claude-8', NULL,
-                         7, NULL, 1,
+                         7, NULL,
                          '2030-01-15T18:42:00.123456Z', '2030-01-15T18:43:10.654321Z')
                     """
                 )
@@ -1566,17 +1513,17 @@ class TestGoldenWireContract:
                     INSERT INTO messages
                         (id, thread_id, ordinal, role, action, display_text,
                          response_markdown, attempt_id, attempt_num, status,
-                         progress_step, coach_mutated, error_message,
+                         progress_step, error_message,
                          created_at, started_at, completed_at)
                     VALUES
                         (11, 7, 0, 'user', 'message',
                          'Move workout: Move 2030-01-16 strength session to 2030-01-18',
-                         NULL, '', 1, 'completed', NULL, 0, NULL,
+                         NULL, '', 1, 'completed', NULL, NULL,
                          '2030-01-15T18:30:00.123456Z', '2030-01-15T18:30:00.123456Z',
                          '2030-01-15T18:30:00.123456Z'),
                         (12, 7, 1, 'assistant', 'message', '',
                          '[ok] `2030-01-16` strength session has no plan-linked logs and `2030-01-18` is free.\n\nProposed change: move `2030-01-16` to `2030-01-18`.',
-                         '22222222-3333-4444-8555-666666666660', 1, 'completed', NULL, 0, NULL,
+                         '22222222-3333-4444-8555-666666666660', 1, 'completed', NULL, NULL,
                          '2030-01-15T18:30:00.123456Z', '2030-01-15T18:30:00.123456Z',
                          '2030-01-15T18:31:05.654321Z')
                     """
@@ -1584,11 +1531,11 @@ class TestGoldenWireContract:
                 cur.execute(
                     """
                     INSERT INTO attempt_receipts
-                        (attempt_id, thread_id, message_id, status, coach_mutated, completed_at)
+                        (attempt_id, thread_id, message_id, status, completed_at)
                     VALUES
-                        ('22222222-3333-4444-8555-666666666664', 8, 18, 'completed', 1,
+                        ('22222222-3333-4444-8555-666666666664', 8, 18, 'completed',
                          '2030-01-15T18:43:10.654321Z'),
-                        ('22222222-3333-4444-8555-666666666663', 7, 16, 'cancelled', 0,
+                        ('22222222-3333-4444-8555-666666666663', 7, 16, 'cancelled',
                          '2030-01-15T18:40:05.000000Z')
                     """
                 )
@@ -1686,27 +1633,27 @@ class TestGoldenWireContract:
                     INSERT INTO messages
                         (id, thread_id, ordinal, role, action, display_text,
                          response_markdown, attempt_id, attempt_num, status,
-                         progress_step, coach_mutated, error_message,
+                         progress_step, error_message,
                          created_at, started_at, completed_at)
                     VALUES
                         (13, 7, 2, 'user', 'message',
                          'Also check if 2030-01-19 is free instead',
-                         NULL, '', 1, 'completed', NULL, 0, NULL,
+                         NULL, '', 1, 'completed', NULL, NULL,
                          '2030-01-15T18:32:00.123456Z', '2030-01-15T18:32:00.123456Z',
                          '2030-01-15T18:32:00.123456Z'),
                         (14, 7, 3, 'assistant', 'message', '',
                          NULL, '22222222-3333-4444-8555-666666666662', 2, 'failed',
-                         NULL, 0, 'Assistant turn timed out after 360s',
+                         NULL, 'Assistant turn timed out after 360s',
                          '2030-01-15T18:32:00.123456Z', '2030-01-15T18:32:10.123456Z',
                          '2030-01-15T18:38:10.123456Z'),
                         (15, 7, 4, 'user', 'message',
                          'Check 2030-01-19 availability',
-                         NULL, '', 1, 'completed', NULL, 0, NULL,
+                         NULL, '', 1, 'completed', NULL, NULL,
                          '2030-01-15T18:40:00.123456Z', '2030-01-15T18:40:00.123456Z',
                          '2030-01-15T18:40:00.123456Z'),
                         (16, 7, 5, 'assistant', 'message', '',
                          NULL, '22222222-3333-4444-8555-666666666663', 1, 'running',
-                         'Running coach-localdb · get_workout_plan (2030-01-19)', 0, NULL,
+                         'Running coach-localdb · get_workout_plan (2030-01-19)', NULL,
                          '2030-01-15T18:40:00.123456Z', '2030-01-15T18:40:00.123456Z',
                          NULL)
                     """
@@ -1785,11 +1732,11 @@ class TestGoldenWireContract:
                     """
                     INSERT INTO threads
                         (id, title, provider, model, provider_session_id, starter_id,
-                         forked_from_id, open_proposal_message_id, coach_mutated,
+                         forked_from_id, open_proposal_message_id,
                          created_at, updated_at)
                     VALUES
                         (9, 'Failed Turn 1', 'agy', 'gemini-4-carbon-high', NULL, NULL,
-                         NULL, NULL, 0,
+                         NULL, NULL,
                          '2030-01-15T18:50:00.123456Z', '2030-01-15T18:50:05.123456Z')
                     """
                 )

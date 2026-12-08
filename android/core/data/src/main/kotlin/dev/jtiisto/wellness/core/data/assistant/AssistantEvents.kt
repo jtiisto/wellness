@@ -7,7 +7,6 @@ import kotlinx.coroutines.flow.receiveAsFlow
 
 /** One-shot snackbar notices emitted by [AssistantStore] and collected at shell level. */
 sealed class AssistantEvent(val message: String) {
-    data object CoachPlanUpdated : AssistantEvent("Workout plan updated — syncing Coach…")
     data object AdoptedBusyTurn : AssistantEvent("Another turn is already in progress")
     data object StopUnconfirmed : AssistantEvent("Stop not yet confirmed — rechecking turn status…")
     data object ThreadDeletedRemotely : AssistantEvent("Conversation was deleted")

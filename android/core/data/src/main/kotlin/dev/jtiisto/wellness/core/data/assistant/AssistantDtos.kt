@@ -53,7 +53,6 @@ data class AttemptReceiptDto(
     @SerialName("thread_id") val threadId: Long,
     @SerialName("message_id") val messageId: Long,
     val status: String,
-    @SerialName("coach_mutated") val coachMutated: Boolean,
 )
 
 @Serializable
@@ -67,7 +66,6 @@ data class ThreadSummaryDto(
     val resumable: Boolean,
     @SerialName("proposal_open") val proposalOpen: Boolean,
     @SerialName("proposal_message_id") val proposalMessageId: Long? = null,
-    @SerialName("coach_mutated") val coachMutated: Boolean,
     @SerialName("created_at") val createdAt: String,
     @SerialName("updated_at") val updatedAt: String,
 )
@@ -83,7 +81,6 @@ data class ThreadDetailDto(
     val resumable: Boolean,
     @SerialName("proposal_open") val proposalOpen: Boolean,
     @SerialName("proposal_message_id") val proposalMessageId: Long? = null,
-    @SerialName("coach_mutated") val coachMutated: Boolean,
     @SerialName("created_at") val createdAt: String,
     @SerialName("updated_at") val updatedAt: String,
     val messages: List<AssistantMessageDto>,
@@ -101,7 +98,6 @@ data class AssistantMessageDto(
     @SerialName("attempt_num") val attemptNum: Int,
     val status: String,
     @SerialName("progress_step") val progressStep: String? = null,
-    @SerialName("coach_mutated") val coachMutated: Boolean,
     @SerialName("error_message") val errorMessage: String? = null,
     @SerialName("created_at") val createdAt: String,
     @SerialName("started_at") val startedAt: String,
@@ -122,7 +118,6 @@ data class TurnAdmissionResponseDto(
 data class StopTurnResponseDto(
     val status: String,
     @SerialName("attempt_id") val attemptId: String,
-    @SerialName("coach_mutated") val coachMutated: Boolean,
 )
 
 @Serializable

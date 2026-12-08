@@ -281,13 +281,6 @@ private fun CompletedAssistantRow(item: TranscriptItem.CompletedAssistantTurn, z
                 style = LogbookTheme.type.eyebrow,
                 color = palette.inkSoft,
             )
-            if (item.coachMutated) {
-                Text(
-                    text = "[PLAN UPDATED]",
-                    style = LogbookTheme.type.eyebrow,
-                    color = palette.ink,
-                )
-            }
         }
         MarkdownBody(blocks = blocks)
     }
@@ -321,13 +314,6 @@ private fun TerminatedAssistantRow(
                 style = LogbookTheme.type.eyebrow,
                 color = palette.ink,
             )
-            if (item.coachMutated) {
-                Text(
-                    text = "[PLAN UPDATED]",
-                    style = LogbookTheme.type.eyebrow,
-                    color = palette.ink,
-                )
-            }
         }
 
         if (item.status == "failed") {

@@ -139,13 +139,6 @@ private fun HistoryThreadRow(
                         style = LogbookTheme.type.eyebrow,
                         color = palette.inkSoft,
                     )
-                    if (row.coachMutated) {
-                        Text(
-                            text = "[PLAN UPDATED]",
-                            style = LogbookTheme.type.eyebrow,
-                            color = palette.ink,
-                        )
-                    }
                     if (mark == AssistantHistoryMark.ACTIVE) {
                         Text(
                             text = row.status.uppercase(),

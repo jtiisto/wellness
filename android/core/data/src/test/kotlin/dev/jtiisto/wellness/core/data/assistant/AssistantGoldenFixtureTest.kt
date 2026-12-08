@@ -371,7 +371,6 @@ class AssistantGoldenFixtureTest {
         assertEquals(18L, receipt.messageId)
         assertEquals("completed", receipt.status)
         assertEquals(TurnStatus.COMPLETED, TurnStatus.fromWire(receipt.status))
-        assertTrue(receipt.coachMutated)
     }
 
     @Test
@@ -403,7 +402,6 @@ class AssistantGoldenFixtureTest {
         assertTrue(summaries[0].resumable)
         assertFalse(summaries[0].proposalOpen)
         assertNull(summaries[0].proposalMessageId)
-        assertTrue(summaries[0].coachMutated)
 
         assertEquals(7L, summaries[1].id)
         assertEquals("codex", summaries[1].provider)
@@ -411,7 +409,6 @@ class AssistantGoldenFixtureTest {
         assertNull(summaries[1].forkedFromId)
         assertTrue(summaries[1].proposalOpen)
         assertEquals(12L, summaries[1].proposalMessageId)
-        assertFalse(summaries[1].coachMutated)
 
         assertEquals(7L, detail.id)
         assertEquals("Move workout: Move 2030-01-16 strength session to 2030-01-18", detail.title)
@@ -423,7 +420,6 @@ class AssistantGoldenFixtureTest {
         assertTrue(detail.resumable)
         assertTrue(detail.proposalOpen)
         assertEquals(12L, detail.proposalMessageId)
-        assertFalse(detail.coachMutated)
         assertEquals(6, detail.messages.size)
 
         // Completed proposal message (id = 12)
@@ -597,7 +593,6 @@ class AssistantGoldenFixtureTest {
             StopTurnResponseDto(
                 status = "cancelled",
                 attemptId = "22222222-3333-4444-8555-666666666663",
-                coachMutated = false,
             ),
             stopRes,
         )

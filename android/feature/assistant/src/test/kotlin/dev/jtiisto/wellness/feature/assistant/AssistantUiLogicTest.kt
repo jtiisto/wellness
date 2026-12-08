@@ -107,7 +107,6 @@ class AssistantUiLogicTest {
         displayText: String = if (role == "user") "Prompt $id" else "",
         responseMarkdown: String? = if (role == "assistant" && status == "completed") "Answer $id" else null,
         errorMessage: String? = if (status == "failed") "Turn timed out" else null,
-        coachMutated: Boolean = false,
         progressStep: String? = null,
     ): AssistantMessageDto = AssistantMessageDto(
         id = id,
@@ -120,7 +119,6 @@ class AssistantUiLogicTest {
         attemptNum = 1,
         status = status,
         progressStep = progressStep,
-        coachMutated = coachMutated,
         errorMessage = errorMessage,
         createdAt = "2030-01-15T18:30:00Z",
         startedAt = "2030-01-15T18:30:00Z",
@@ -136,10 +134,9 @@ class AssistantUiLogicTest {
         resumable: Boolean = true,
         proposalOpen: Boolean = false,
         proposalMessageId: Long? = null,
-        coachMutated: Boolean = false,
         messages: List<AssistantMessageDto> = listOf(
             sampleMessage(11L, 0, "user"),
-            sampleMessage(12L, 1, "assistant", coachMutated = coachMutated),
+            sampleMessage(12L, 1, "assistant"),
         ),
     ): ThreadDetailDto = ThreadDetailDto(
         id = id,
@@ -151,7 +148,6 @@ class AssistantUiLogicTest {
         resumable = resumable,
         proposalOpen = proposalOpen,
         proposalMessageId = proposalMessageId,
-        coachMutated = coachMutated,
         createdAt = "2030-01-15T18:30:00Z",
         updatedAt = "2030-01-15T18:31:00Z",
         messages = messages,
@@ -726,7 +722,6 @@ class AssistantUiLogicTest {
             status = "completed",
             resumable = true,
             proposalOpen = false,
-            coachMutated = false,
             createdAt = "2030-01-15T18:30:00Z",
             updatedAt = "2030-01-15T18:30:00Z",
         )

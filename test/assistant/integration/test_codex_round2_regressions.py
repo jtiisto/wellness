@@ -551,7 +551,6 @@ class TestM1CodexRound2Regressions:
             user_display_text=disp,
             action=eff_act,
             ordinal=1,
-            thread_coach_mutated=False,
             proposal_snapshot_text=snap,
             local_date="2030-01-19",
             clock_line="2030-01-19 (Saturday) 08:00 America/New_York (UTC-05:00)",
@@ -887,9 +886,9 @@ class TestM1CodexRound2Regressions:
                 """
                 INSERT INTO threads
                     (title, provider, model, provider_session_id, starter_id,
-                     forked_from_id, open_proposal_message_id, coach_mutated,
+                     forked_from_id, open_proposal_message_id,
                      created_at, updated_at)
-                VALUES ('R3-01', 'claude', NULL, NULL, NULL, NULL, NULL, 0,
+                VALUES ('R3-01', 'claude', NULL, NULL, NULL, NULL, NULL,
                         '2030-01-10T00:00:00.000000Z', '2030-01-10T00:00:00.000000Z')
                 """
             )
@@ -899,9 +898,9 @@ class TestM1CodexRound2Regressions:
                 INSERT INTO messages
                     (thread_id, ordinal, role, action, display_text, prompt_sent,
                      attempt_id, attempt_num, status, runner_pgid, runner_birth_id,
-                     runner_boot_id, coach_mutated, created_at, started_at)
+                     runner_boot_id, created_at, started_at)
                 VALUES (?, 1, 'assistant', 'message', '', 'p', ?, 1,
-                        'running', ?, ?, ?, 0,
+                        'running', ?, ?, ?,
                         '2020-01-01T00:00:00.000000Z', '2020-01-01T00:00:00.000000Z')
                 """,
                 (tid, aid, p_child.pid, dead_child_birth, cur_boot),

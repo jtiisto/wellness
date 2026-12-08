@@ -66,10 +66,8 @@ from .assistant_config import (
     serialize_starters_for_wire,
 )
 from .assistant_db import (
-    EMPTY_COACH_PLAN_DIGEST,
     AssistantDomainError,
     check_not_busy,
-    compute_coach_plan_digest,
     delete_thread_tx,
     dismiss_proposal_tx,
     get_active_turn_envelope,
@@ -244,7 +242,6 @@ def _snapshot_fingerprint(
         t_row["updated_at"],
         t_row["open_proposal_message_id"],
         t_row["provider_session_id"],
-        t_row["coach_mutated"],
         len(m_rows),
         tail["id"] if tail is not None else None,
         tail["attempt_id"] if tail is not None else None,
@@ -640,7 +637,7 @@ class AttemptCoordinator:
         birth_id: str,
         boot_id: str,
         abort_preflight: threading.Event,
-    ) -> tuple[str, dict[str, str], tuple[int, int] | None, bool]:
+    ) -> tuple[dict[str, str], tuple[int, int] | None, bool]:
         """Off-loop preflight executed via un-cancelled `loop.run_in_executor` future."""
         record_runner_started(
             self.acc,
@@ -651,11 +648,7 @@ class AttemptCoordinator:
             runner_boot_id=boot_id,
         )
         if abort_preflight.is_set():
-            return EMPTY_COACH_PLAN_DIGEST, {}, None, False
-
-        baseline_digest, _ = compute_coach_plan_digest(self.coach_db_path)
-        if abort_preflight.is_set():
-            return baseline_digest, {}, None, False
+            return {}, None, False
 
         root_id_box: list[tuple[int, int] | None] = []
         agy_baseline = materialize_provider_preflight(
@@ -679,7 +672,7 @@ class AttemptCoordinator:
                 attempt_id=state.attempt_id,
                 gate_sock_path=self.gate_sock_path(state.attempt_id),
             )
-        return baseline_digest, agy_baseline, agy_root_id, agy_dst_existed
+        return agy_baseline, agy_root_id, agy_dst_existed
 
     @staticmethod
     def _wait_proc_sync(proc: subprocess.Popen) -> int:
@@ -906,7 +899,6 @@ class AttemptCoordinator:
         outcome_markdown: str | None,
         has_proposal: bool,
         outcome_session_id: str | None,
-        coach_mutated: bool,
         outcome_error: str | None,
         outcome_cli_meta: dict[str, Any] | None,
     ) -> None:
@@ -941,7 +933,6 @@ class AttemptCoordinator:
                             response_markdown=cur_md,
                             has_proposal=cur_prop,
                             provider_session_id=outcome_session_id,
-                            coach_mutated=coach_mutated,
                             error_message=cur_err,
                             cli_metadata=outcome_cli_meta,
                             turn_clock=state.turn_clock,
@@ -969,7 +960,6 @@ class AttemptCoordinator:
                             response_markdown=None,
                             has_proposal=False,
                             provider_session_id=outcome_session_id,
-                            coach_mutated=coach_mutated,
                             error_message=cur_err,
                             cli_metadata=None,
                             turn_clock=state.turn_clock,
@@ -1033,7 +1023,6 @@ class AttemptCoordinator:
         stream_tasks: list[asyncio.Task] = []
 
         launch: PlannedCliLaunch | None = None
-        baseline_coach_digest = EMPTY_COACH_PLAN_DIGEST
         agy_baseline_shas: dict[str, str] = {}
         agy_root_dev_ino: tuple[int, int] | None = None
         agy_dst_existed: bool | None = None
@@ -1167,7 +1156,6 @@ class AttemptCoordinator:
                             pass
                         raise _AttemptCancelled()
                     (
-                        baseline_coach_digest,
                         agy_baseline_shas,
                         agy_root_dev_ino,
                         agy_dst_existed,
@@ -1450,11 +1438,9 @@ class AttemptCoordinator:
             # 1. Join any in-flight preflight worker BEFORE touching gate_w, guard, or slot.
             if inflight_preflight_future is not None:
                 try:
-                    pf_digest, pf_agy_shas, pf_root_id, pf_dst_existed = await asyncio.shield(
+                    pf_agy_shas, pf_root_id, pf_dst_existed = await asyncio.shield(
                         inflight_preflight_future
                     )
-                    if not baseline_coach_digest or baseline_coach_digest == EMPTY_COACH_PLAN_DIGEST:
-                        baseline_coach_digest = pf_digest
                     if not agy_baseline_shas and pf_agy_shas:
                         agy_baseline_shas = pf_agy_shas
                     if agy_root_dev_ino is None and pf_root_id is not None:
@@ -1571,26 +1557,14 @@ class AttemptCoordinator:
                     outcome_error = str(sync_exc)
                     outcome_markdown = None
 
-            # 5. Sample post-turn coach.db SHA-256 plan digest.
-            if not released:
-                coach_mutated = False
-            else:
-                try:
-                    post_digest, post_ok = await asyncio.to_thread(
-                        compute_coach_plan_digest, self.coach_db_path
-                    )
-                    coach_mutated = (not post_ok) or (post_digest != baseline_coach_digest)
-                except Exception:
-                    coach_mutated = True
-
-            # 6. CommonMark AST [proposal] stripping on completed turns.
+            # 5. CommonMark AST [proposal] stripping on completed turns.
             has_proposal = False
             if outcome_status == "completed":
                 outcome_markdown, has_proposal = parse_and_strip_proposal(
                     outcome_markdown or ""
                 )
 
-            # 7. Supervised, fenced guard unlink + receipt commit + slot release + done_event.
+            # 6. Supervised, fenced guard unlink + receipt commit + slot release + done_event.
             # If subreaper descendant drain could NOT be verified on this boot (e.g. abnormal
             # SIGKILL of assistant_gate while an out-of-pgid grandchild may still run), fail
             # closed: retain .assistant_ro_guard and active_attempt without setting done_event.
@@ -1602,7 +1576,6 @@ class AttemptCoordinator:
                     outcome_markdown=outcome_markdown,
                     has_proposal=has_proposal,
                     outcome_session_id=outcome_session_id,
-                    coach_mutated=coach_mutated,
                     outcome_error=outcome_error,
                     outcome_cli_meta=outcome_cli_meta,
                 )
@@ -1954,9 +1927,9 @@ def create_router(
                     """
                     INSERT INTO threads
                         (title, provider, model, provider_session_id, starter_id,
-                         forked_from_id, open_proposal_message_id, coach_mutated,
+                         forked_from_id, open_proposal_message_id,
                          created_at, updated_at)
-                    VALUES (?, ?, ?, NULL, ?, NULL, NULL, 0, ?, ?)
+                    VALUES (?, ?, ?, NULL, ?, NULL, NULL, ?, ?)
                     """,
                     (spec_title, resolved_pid, resolved_model, starter_id_val, now, now),
                 )
@@ -1966,9 +1939,9 @@ def create_router(
                     """
                     INSERT INTO messages
                         (thread_id, ordinal, role, action, display_text, intent_body, prompt_sent,
-                         attempt_id, attempt_num, status, coach_mutated,
+                         attempt_id, attempt_num, status,
                          created_at, started_at, completed_at)
-                    VALUES (?, 0, 'user', 'message', ?, ?, ?, '', 1, 'completed', 0, ?, ?, ?)
+                    VALUES (?, 0, 'user', 'message', ?, ?, ?, '', 1, 'completed', ?, ?, ?)
                     """,
                     (thread_id, spec_display, spec_intent, spec_prompt, now, now, now),
                 )
@@ -1976,9 +1949,9 @@ def create_router(
                     """
                     INSERT INTO messages
                         (thread_id, ordinal, role, action, display_text, intent_body, prompt_sent,
-                         attempt_id, attempt_num, status, coach_mutated,
+                         attempt_id, attempt_num, status,
                          created_at, started_at)
-                    VALUES (?, 1, 'assistant', 'message', '', ?, ?, ?, 1, 'pending', 0, ?, ?)
+                    VALUES (?, 1, 'assistant', 'message', '', ?, ?, ?, 1, 'pending', ?, ?)
                     """,
                     (thread_id, spec_intent, spec_prompt, attempt_id, now, now),
                 )
@@ -2162,9 +2135,9 @@ def create_router(
                     INSERT INTO messages
                         (thread_id, ordinal, role, action, consumed_proposal_id,
                          proposal_snapshot_text, display_text, intent_body, prompt_sent,
-                         attempt_id, attempt_num, status, coach_mutated,
+                         attempt_id, attempt_num, status,
                          created_at, started_at, completed_at)
-                    VALUES (?, ?, 'user', ?, ?, ?, ?, ?, ?, '', 1, 'completed', 0, ?, ?, ?)
+                    VALUES (?, ?, 'user', ?, ?, ?, ?, ?, ?, '', 1, 'completed', ?, ?, ?)
                     """,
                     (
                         thread_id,
@@ -2185,9 +2158,9 @@ def create_router(
                     INSERT INTO messages
                         (thread_id, ordinal, role, action, consumed_proposal_id,
                          proposal_snapshot_text, display_text, intent_body, prompt_sent,
-                         attempt_id, attempt_num, status, coach_mutated,
+                         attempt_id, attempt_num, status,
                          created_at, started_at)
-                    VALUES (?, ?, 'assistant', ?, ?, ?, '', ?, ?, ?, 1, 'pending', 0, ?, ?)
+                    VALUES (?, ?, 'assistant', ?, ?, ?, '', ?, ?, ?, 1, 'pending', ?, ?)
                     """,
                     (
                         thread_id,
@@ -2370,7 +2343,6 @@ def create_router(
                            runner_pgid = NULL,
                            runner_birth_id = NULL,
                            runner_boot_id = NULL,
-                           coach_mutated = 0,
                            error_message = NULL,
                            cli_metadata = NULL,
                            started_at = ?,
@@ -2571,9 +2543,9 @@ def create_router(
                     """
                     INSERT INTO threads
                         (title, provider, model, provider_session_id, starter_id,
-                         forked_from_id, open_proposal_message_id, coach_mutated,
+                         forked_from_id, open_proposal_message_id,
                          created_at, updated_at)
-                    VALUES (?, ?, ?, NULL, NULL, ?, NULL, 0, ?, ?)
+                    VALUES (?, ?, ?, NULL, NULL, ?, NULL, ?, ?)
                     """,
                     (new_title, resolved_pid, resolved_model, thread_id, now, now),
                 )
@@ -2585,9 +2557,9 @@ def create_router(
                         (thread_id, ordinal, role, action, consumed_proposal_id,
                          proposal_snapshot_text, display_text, intent_body,
                          prior_pairs_json, prompt_sent,
-                         attempt_id, attempt_num, status, coach_mutated,
+                         attempt_id, attempt_num, status,
                          created_at, started_at, completed_at)
-                    VALUES (?, 0, 'user', ?, ?, ?, ?, ?, ?, ?, '', 1, 'completed', 0, ?, ?, ?)
+                    VALUES (?, 0, 'user', ?, ?, ?, ?, ?, ?, ?, '', 1, 'completed', ?, ?, ?)
                     """,
                     (
                         new_thread_id,
@@ -2609,9 +2581,9 @@ def create_router(
                         (thread_id, ordinal, role, action, consumed_proposal_id,
                          proposal_snapshot_text, display_text, intent_body,
                          prior_pairs_json, prompt_sent,
-                         attempt_id, attempt_num, status, coach_mutated,
+                         attempt_id, attempt_num, status,
                          created_at, started_at)
-                    VALUES (?, 1, 'assistant', ?, ?, ?, '', ?, ?, ?, ?, 1, 'pending', 0, ?, ?)
+                    VALUES (?, 1, 'assistant', ?, ?, ?, '', ?, ?, ?, ?, 1, 'pending', ?, ?)
                     """,
                     (
                         new_thread_id,
@@ -2873,7 +2845,6 @@ def _prepare_retry_from_rows(
             user_display_text=user_display,
             action=msg_action,
             ordinal=ordinal,
-            thread_coach_mutated=bool(t_row["coach_mutated"]),
             proposal_snapshot_text=latest_asst["proposal_snapshot_text"],
             local_date=local_date,
             clock_line=clock_line,
@@ -3056,7 +3027,6 @@ def _prepare_fork_from_rows(
             failed_user_display_text=failed_user_display,
             failed_user_intent_body=failed_user_intent,
             failed_turn_action=failed_turn_action,
-            source_coach_mutated=bool(source_thread["coach_mutated"]),
             intent_body_out=intent_box,
         )
         intent_body = intent_box[0] if intent_box else display_text

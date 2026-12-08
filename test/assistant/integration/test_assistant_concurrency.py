@@ -218,10 +218,10 @@ def _insert_orphan_turn_in_db(
                 """
                 INSERT INTO threads
                     (title, provider, model, provider_session_id, starter_id,
-                     forked_from_id, open_proposal_message_id, coach_mutated,
+                     forked_from_id, open_proposal_message_id,
                      created_at, updated_at)
                 VALUES ('Orphan thread 2030-01-20', 'agy', 'gemini-4-carbon-high',
-                        'agy-orphan-sid', NULL, NULL, NULL, 0, ?, ?)
+                        'agy-orphan-sid', NULL, NULL, NULL, ?, ?)
                 """,
                 (now, now),
             )
@@ -230,10 +230,10 @@ def _insert_orphan_turn_in_db(
                 """
                 INSERT INTO messages
                     (thread_id, ordinal, role, action, display_text, prompt_sent,
-                     attempt_id, attempt_num, status, coach_mutated,
+                     attempt_id, attempt_num, status,
                      created_at, started_at, completed_at)
                 VALUES (?, 0, 'user', ?, 'Orphan request 2030-01-20', 'prompt',
-                        '', 1, 'completed', 0, ?, ?, ?)
+                        '', 1, 'completed', ?, ?, ?)
                 """,
                 (tid, action, now, now, now),
             )
@@ -242,9 +242,9 @@ def _insert_orphan_turn_in_db(
                 INSERT INTO messages
                     (thread_id, ordinal, role, action, display_text, prompt_sent,
                      attempt_id, attempt_num, status, runner_pgid, runner_birth_id,
-                     runner_boot_id, coach_mutated, created_at, started_at)
+                     runner_boot_id, created_at, started_at)
                 VALUES (?, 1, 'assistant', ?, '', 'prompt',
-                        ?, 1, 'running', ?, ?, ?, 0, ?, ?)
+                        ?, 1, 'running', ?, ?, ?, ?, ?)
                 """,
                 (tid, action, attempt_id, pgid, birth_id, boot_id, now, now),
             )
@@ -496,7 +496,6 @@ class TestPreflightWorkerJoinAndZeroKillpg:
                     assert r_apply.status_code == 201, r_apply.text
                     settled_apply = await _wait_until_attempt_terminal(ac, r_apply.json()["attempt_id"])
                     assert settled_apply["status"] == "completed"
-                    assert settled_apply["coach_mutated"] is True
             finally:
                 release_guard_write.set()
                 await coord.shutdown()
@@ -604,7 +603,6 @@ class TestPreflightWorkerJoinAndZeroKillpg:
                     assert stop_resp.json() == {
                         "status": "cancelled",
                         "attempt_id": msg_aid,
-                        "coach_mutated": False,
                     }
                     assert not guard_path.exists(), "Stale .assistant_ro_guard leaked after /stop join!"
                     assert killpg_calls == []
@@ -619,7 +617,6 @@ class TestPreflightWorkerJoinAndZeroKillpg:
                     assert r3.status_code == 201, r3.text
                     settled3 = await _wait_until_attempt_terminal(ac, r3.json()["attempt_id"])
                     assert settled3["status"] == "completed"
-                    assert settled3["coach_mutated"] is True
             finally:
                 release_guard_write.set()
                 await coord.shutdown()
@@ -816,7 +813,6 @@ class TestSilentStreamingTurnTimeout:
                         "thread_id": tid,
                         "message_id": r.json()["message_id"],
                         "status": "failed",
-                        "coach_mutated": False,
                     }
 
                     detail = (await ac.get(f"/api/assistant/threads/{tid}")).json()
@@ -974,7 +970,6 @@ class TestStrictStopDeadlineOffLoop:
                     release_proc_wait.set()
                     settled = await _wait_until_attempt_terminal(ac, aid, timeout_sec=5.0)
                     assert settled["status"] == "cancelled"
-                    assert settled["coach_mutated"] is False
                     assert not guard_path.exists()
                     assert coord.active_attempt is None
 
@@ -987,7 +982,6 @@ class TestStrictStopDeadlineOffLoop:
                     assert stop_ok.json() == {
                         "status": "cancelled",
                         "attempt_id": aid,
-                        "coach_mutated": False,
                     }
             finally:
                 release_proc_wait.set()
@@ -1000,14 +994,10 @@ class TestStrictStopDeadlineOffLoop:
 
 
 class TestOwnerlessOrphanStopAndStartupRecovery:
-    @pytest.mark.parametrize(
-        ("action", "expected_coach_mutated"),
-        [("message", False), ("apply", True)],
-    )
+    @pytest.mark.parametrize("action", ["message", "apply"])
     def test_ownerless_orphan_stop_terminates_over_control_socket_with_pidfd_and_settles_cancelled(
         self,
         action: str,
-        expected_coach_mutated: bool,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ):
@@ -1093,14 +1083,11 @@ class TestOwnerlessOrphanStopAndStartupRecovery:
                     assert stop_resp.json() == {
                         "status": "cancelled",
                         "attempt_id": aid,
-                        "coach_mutated": expected_coach_mutated,
                     }
 
                     detail = (await ac.get(f"/api/assistant/threads/{tid}")).json()
                     assert detail["status"] == "cancelled"
-                    assert detail["coach_mutated"] is expected_coach_mutated
                     assert detail["messages"][1]["status"] == "cancelled"
-                    assert detail["messages"][1]["coach_mutated"] is expected_coach_mutated
 
                     rec = (await ac.get(f"/api/assistant/attempts/{aid}")).json()
                     assert rec == {
@@ -1108,7 +1095,6 @@ class TestOwnerlessOrphanStopAndStartupRecovery:
                         "thread_id": tid,
                         "message_id": detail["messages"][1]["id"],
                         "status": "cancelled",
-                        "coach_mutated": expected_coach_mutated,
                     }
             finally:
                 if orphan["sock_path"].exists():
@@ -1203,11 +1189,9 @@ class TestOwnerlessOrphanStopAndStartupRecovery:
                             "thread_id": tid,
                             "message_id": mid,
                             "status": "failed",
-                            "coach_mutated": True,
                         }
                         detail = (await ac.get(f"/api/assistant/threads/{tid}")).json()
                         assert detail["status"] == "failed"
-                        assert detail["coach_mutated"] is True
                         assert (
                             detail["messages"][1]["error_message"]
                             == "Server restarted while turn was in progress."
