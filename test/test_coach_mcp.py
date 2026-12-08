@@ -20,7 +20,7 @@ from coach_mcp.server import (
     _transform_block_to_exercises,
     create_mcp_server,
 )
-from mcp_tools import extract_tools
+from mcp_tools import extract_tools, list_tools
 
 
 # ==================== Phase 3: shared-package import boundary ====================
@@ -2695,3 +2695,402 @@ class TestMoveWorkoutPlan:
         with pytest.raises(ValueError, match="workout log"):
             self.tools["move_workout_plan"](
                 from_date=self.SRC, to_date=self.DST, swap=True)
+
+
+# ==================== COACH_MCP_READ_ONLY ====================
+
+
+def _ro_plan(day_name: str = "Synthetic Upper Strength") -> dict:
+    return {
+        "day_name": day_name,
+        "location": "Home",
+        "phase": "Foundation",
+        "blocks": [
+            {
+                "block_type": "warmup",
+                "title": "Warmup",
+                "exercises": [
+                    {
+                        "id": "warmup_0",
+                        "name": "Mobility Prep",
+                        "type": "checklist",
+                        "items": ["Cat-Cow x10", "Bird-Dog x5/side"],
+                    }
+                ],
+            },
+            {
+                "block_type": "strength",
+                "title": "Main Lifts",
+                "rest_guidance": "Rest 2 min",
+                "exercises": [
+                    {
+                        "id": "ex_1",
+                        "name": "KB Goblet Squat",
+                        "type": "strength",
+                        "target_sets": 3,
+                        "target_reps": "10",
+                    }
+                ],
+            },
+        ],
+    }
+
+
+def _wire_tools(mcp_server) -> dict:
+    """`{wire tool name: callable}`; fails if two listed tools share a name."""
+    listed = list_tools(mcp_server)
+    names = [tool.name for tool in listed]
+    assert len(names) == len(set(names)), names
+    return {tool.name: tool.fn for tool in listed}
+
+
+@pytest.mark.integration
+class TestCoachMcpReadOnly:
+    """`MCPConfig(read_only=True)` refuses every write tool; reads keep working."""
+
+    DATE_A = "2030-01-10"
+    DATE_MOVE_DST = "2030-01-11"
+    DATE_DELETE = "2030-01-12"
+    DATE_LOGGED_EX = "2030-01-15"
+    DATE_LOGGED_BLK = "2030-01-16"
+    DATE_NEW_SET = "2030-01-20"
+    DATE_NEW_INGEST = "2030-01-22"
+
+    READ_TOOLS = frozenset({
+        "get_workout_plan",
+        "list_scheduled_dates",
+        "get_workout_logs",
+        "get_workout_summary",
+        "search_exercises",
+        "get_exercise_history",
+    })
+
+    @pytest.fixture(autouse=True)
+    def setup_db(self, tmp_path):
+        from modules.coach import init_database as init_coach_database
+        from modules.db import DbAccessor
+
+        self.db_path = tmp_path / "coach_read_only_test.db"
+        init_coach_database(DbAccessor(self.db_path))
+        seed = extract_tools(create_mcp_server(MCPConfig(db_path=self.db_path)))
+        for d in (self.DATE_A, self.DATE_DELETE):
+            assert seed["set_workout_plan"](date=d, plan=_ro_plan())["success"] is True
+        self.pe_logged_ex_id = self._seed_logged_exercise(
+            seed, self.DATE_LOGGED_EX, "ex_logged"
+        )
+        self.pe_logged_blk_id = self._seed_logged_exercise(
+            seed, self.DATE_LOGGED_BLK, "ex_block_logged"
+        )
+
+    def _seed_logged_exercise(self, tools, date_str: str, ex_key: str) -> int:
+        plan = {
+            "day_name": f"Logged Day {date_str}",
+            "blocks": [
+                {
+                    "block_type": "strength",
+                    "title": "Main",
+                    "exercises": [
+                        {
+                            "id": ex_key,
+                            "name": "Barbell Bench Press",
+                            "type": "strength",
+                            "target_sets": 3,
+                            "target_reps": "8",
+                        }
+                    ],
+                }
+            ],
+        }
+        assert tools["set_workout_plan"](date=date_str, plan=plan)["success"] is True
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        try:
+            pe = conn.execute(
+                "SELECT pe.id, pe.session_id FROM planned_exercises pe "
+                "JOIN workout_sessions ws ON pe.session_id = ws.id "
+                "WHERE ws.date = ? AND pe.exercise_key = ?",
+                (date_str, ex_key),
+            ).fetchone()
+            assert pe is not None
+            conn.execute(
+                "INSERT INTO workout_session_logs (session_id, date, last_modified) "
+                "VALUES (?, ?, ?)",
+                (pe["session_id"], date_str, f"{date_str}T09:00:00Z"),
+            )
+            log_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            conn.execute(
+                "INSERT INTO exercise_logs "
+                "(session_log_id, exercise_id, exercise_key, last_modified) "
+                "VALUES (?, ?, ?, ?)",
+                (log_id, pe["id"], ex_key, f"{date_str}T09:00:00Z"),
+            )
+            conn.commit()
+            return int(pe["id"])
+        finally:
+            conn.close()
+
+    def _fetch_exercise_log(self, date_str: str, ex_key: str):
+        conn = sqlite3.connect(self.db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            return conn.execute(
+                "SELECT el.exercise_id, el.exercise_key "
+                "FROM exercise_logs el "
+                "JOIN workout_session_logs sl ON el.session_log_id = sl.id "
+                "WHERE sl.date = ? AND el.exercise_key = ?",
+                (date_str, ex_key),
+            ).fetchone()
+        finally:
+            conn.close()
+
+    def _snapshot(self):
+        conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True)
+        try:
+            dump = list(conn.iterdump())
+        finally:
+            conn.close()
+        return self.db_path.read_bytes(), dump
+
+    def _write_calls(self, sequential: bool = False):
+        """One call per write tool, each valid against the seed.
+
+        `sequential=True` runs them in order on one db: `add_block` has already
+        added a third block when `reorder_blocks` runs.
+        """
+        block_order = [1, 0, 2] if sequential else [1, 0]
+        return {
+            "set_workout_plan": lambda t: t["set_workout_plan"](
+                date=self.DATE_NEW_SET, plan=_ro_plan("New Plan")),
+            "update_exercise": lambda t: t["update_exercise"](
+                date=self.DATE_A, exercise_id="ex_1", updates={"target_sets": 5}),
+            "add_exercise": lambda t: t["add_exercise"](
+                date=self.DATE_A,
+                exercise={
+                    "id": "ex_added",
+                    "name": "DB Romanian Deadlift",
+                    "type": "strength",
+                    "target_sets": 3,
+                    "target_reps": "10",
+                },
+                block_position=1),
+            "update_plan_metadata": lambda t: t["update_plan_metadata"](
+                date=self.DATE_A, updates={"day_name": "Renamed Day"}),
+            "add_block": lambda t: t["add_block"](
+                date=self.DATE_A, block={"block_type": "cardio", "title": "Finisher"}),
+            "update_block": lambda t: t["update_block"](
+                date=self.DATE_A, block_position=1, updates={"title": "Renamed Block"}),
+            "reorder_blocks": lambda t: t["reorder_blocks"](
+                date=self.DATE_A, order=block_order),
+            "move_workout_plan": lambda t: t["move_workout_plan"](
+                from_date=self.DATE_A, to_date=self.DATE_MOVE_DST),
+            "delete_workout_plan": lambda t: t["delete_workout_plan"](date=self.DATE_DELETE),
+            "remove_exercise": lambda t: t["remove_exercise"](
+                date=self.DATE_LOGGED_EX, exercise_id="ex_logged"),
+            "remove_block": lambda t: t["remove_block"](
+                date=self.DATE_LOGGED_BLK, block_position=0, force=True),
+            "ingest_training_program": lambda t: t["ingest_training_program"](
+                plans={self.DATE_NEW_INGEST: _ro_plan("Ingested")}),
+        }
+
+    def _read_calls(self, tools):
+        return {
+            "get_workout_plan": tools["get_workout_plan"](
+                start_date="2030-01-01", end_date="2030-01-31"),
+            "list_scheduled_dates": tools["list_scheduled_dates"](
+                start_date="2030-01-01", end_date="2030-01-31"),
+            "get_workout_logs": tools["get_workout_logs"](
+                start_date="2030-01-01", end_date="2030-01-31"),
+            "get_workout_summary": tools["get_workout_summary"](days=30),
+            "search_exercises": tools["search_exercises"](query="Goblet"),
+            "get_exercise_history": tools["get_exercise_history"](
+                exercise_slug="barbell_bench_press"),
+        }
+
+    def test_tool_set_is_fully_classified(self):
+        tools = _wire_tools(create_mcp_server(MCPConfig(db_path=self.db_path)))
+        assert set(self._write_calls()) | self.READ_TOOLS == set(tools)
+        assert not set(self._write_calls()) & self.READ_TOOLS
+
+    def test_read_only_probe_inputs_are_valid_on_the_seed(self, tmp_path):
+        """Each probe used under the flag succeeds alone on a writable copy of the seed,
+        so the read-only refusal is the flag's and never input validation."""
+        seed_bytes = self.db_path.read_bytes()
+        for name, call in self._write_calls().items():
+            copy = tmp_path / f"probe_{name}.db"
+            copy.write_bytes(seed_bytes)
+            tools = _wire_tools(create_mcp_server(MCPConfig(db_path=copy)))
+            res = call(tools)
+            if name == "ingest_training_program":
+                assert res["success_count"] == 1 and res["failed_count"] == 0, res
+            else:
+                assert res["success"] is True, (name, res)
+
+    def test_read_only_refuses_every_write_tool_and_leaves_db_unchanged(self):
+        before = self._snapshot()
+        tools = _wire_tools(
+            create_mcp_server(MCPConfig(db_path=self.db_path, read_only=True))
+        )
+        write_calls = self._write_calls()
+        assert set(write_calls) == set(tools) - self.READ_TOOLS
+
+        for name, call in write_calls.items():
+            if name == "ingest_training_program":
+                res = call(tools)
+                assert res["success_count"] == 0
+                assert res["failed_count"] == 1
+                assert "COACH_MCP_READ_ONLY" in res["failed"][0]["error"]
+                continue
+            with pytest.raises((PermissionError, ValueError), match="COACH_MCP_READ_ONLY"):
+                call(tools)
+
+        after = self._snapshot()
+        assert after[1] == before[1]
+        assert after[0] == before[0]
+
+        # Reads work under the flag and see the unchanged seed.
+        reads = self._read_calls(tools)
+        assert set(reads) == self.READ_TOOLS
+        assert [p["date"] for p in reads["get_workout_plan"]] == [
+            self.DATE_A, self.DATE_DELETE, self.DATE_LOGGED_EX, self.DATE_LOGGED_BLK,
+        ]
+        assert reads["list_scheduled_dates"] == [
+            self.DATE_A, self.DATE_DELETE, self.DATE_LOGGED_EX, self.DATE_LOGGED_BLK,
+        ]
+        assert len(reads["get_workout_logs"]) == 2
+        assert isinstance(reads["get_workout_summary"], dict)
+        assert any(e["slug"] == "kb_goblet_squat" for e in reads["search_exercises"])
+        assert isinstance(reads["get_exercise_history"], dict)
+        plan_a = reads["get_workout_plan"][0]["plan"]
+        assert plan_a["day_name"] == "Synthetic Upper Strength"
+        assert plan_a["blocks"][1]["exercises"][0]["target_sets"] == 3
+        assert self._fetch_exercise_log(self.DATE_LOGGED_EX, "ex_logged")[
+            "exercise_id"] == self.pe_logged_ex_id
+        assert self._fetch_exercise_log(self.DATE_LOGGED_BLK, "ex_block_logged")[
+            "exercise_id"] == self.pe_logged_blk_id
+
+        for config in (
+            MCPConfig(db_path=self.db_path, read_only=True),
+            MCPConfig(db_path=self.db_path),
+        ):
+            with DatabaseManager(config).get_connection(read_only=True) as conn:
+                assert conn.execute("SELECT COUNT(*) FROM workout_sessions").fetchone()[0] == 4
+                with pytest.raises(sqlite3.OperationalError) as ro_exc:
+                    conn.execute("DELETE FROM workout_sessions")
+                assert ro_exc.value.sqlite_errorname == "SQLITE_READONLY"
+
+        # Reads and read-only connections left the database untouched too.
+        after_reads = self._snapshot()
+        assert after_reads[1] == before[1]
+        assert after_reads[0] == before[0]
+
+    def test_same_write_tools_succeed_with_flag_off(self):
+        tools = _wire_tools(
+            create_mcp_server(MCPConfig(db_path=self.db_path, read_only=False))
+        )
+        results = {
+            name: call(tools) for name, call in self._write_calls(sequential=True).items()
+        }
+        assert results["update_exercise"]["updated_exercise"]["target_sets"] == 5
+
+        ingest = results.pop("ingest_training_program")
+        assert ingest["success_count"] == 1 and ingest["failed_count"] == 0
+        for name, res in results.items():
+            assert res["success"] is True, name
+
+        assert tools["get_workout_plan"](start_date=self.DATE_A, end_date=self.DATE_A) == []
+        assert tools["get_workout_plan"](
+            start_date=self.DATE_DELETE, end_date=self.DATE_DELETE) == []
+        moved = tools["get_workout_plan"](
+            start_date=self.DATE_MOVE_DST, end_date=self.DATE_MOVE_DST)
+        assert len(moved) == 1
+        assert moved[0]["plan"]["day_name"] == "Renamed Day"
+        moved_ex_1 = [
+            ex for blk in moved[0]["plan"]["blocks"] for ex in blk.get("exercises", [])
+            if ex["id"] == "ex_1"
+        ]
+        assert len(moved_ex_1) == 1
+        assert moved_ex_1[0]["target_sets"] == 5
+        assert [b["title"] for b in moved[0]["plan"]["blocks"]] == [
+            "Renamed Block", "Warmup", "Finisher",
+        ]
+        assert tools["list_scheduled_dates"](
+            start_date="2030-01-01", end_date="2030-01-31"
+        ) == [
+            self.DATE_MOVE_DST, self.DATE_LOGGED_EX, self.DATE_LOGGED_BLK,
+            self.DATE_NEW_SET, self.DATE_NEW_INGEST,
+        ]
+
+        # Log-orphaning on remove_exercise / remove_block(force=True).
+        ex_log = self._fetch_exercise_log(self.DATE_LOGGED_EX, "ex_logged")
+        assert ex_log is not None
+        assert ex_log["exercise_id"] is None
+        assert ex_log["exercise_key"] == "ex_logged"
+        blk_log = self._fetch_exercise_log(self.DATE_LOGGED_BLK, "ex_block_logged")
+        assert blk_log is not None
+        assert blk_log["exercise_id"] is None
+        assert blk_log["exercise_key"] == "ex_block_logged"
+
+    def test_server_starts_and_database_manager_refuses_writes_under_flag(self):
+        config = MCPConfig(db_path=self.db_path, read_only=True)
+        create_mcp_server(config)
+        db = DatabaseManager(config)
+        for attempt in (
+            lambda: db.get_connection(read_only=False),
+            lambda: db.execute_write(
+                "UPDATE workout_sessions SET day_name = 'X' WHERE date = ?", [self.DATE_A]),
+            lambda: db.execute_query(
+                "DELETE FROM workout_sessions", read_only=False),
+        ):
+            with pytest.raises(PermissionError, match="COACH_MCP_READ_ONLY"):
+                attempt()
+        with pytest.raises(PermissionError, match="COACH_MCP_READ_ONLY"):
+            with db.transaction():
+                pass
+        assert db.execute_query(
+            "SELECT day_name FROM workout_sessions WHERE date = ?", [self.DATE_A]
+        ) == [{"day_name": "Synthetic Upper Strength"}]
+
+
+@pytest.mark.unit
+class TestConfigFromEnv:
+    """`config_from_env` reads `COACH_DB_PATH` and `COACH_MCP_READ_ONLY` ("1" only)."""
+
+    def test_flag_values(self, tmp_path, monkeypatch):
+        from coach_mcp.server import READ_ONLY_ENV_VAR, config_from_env
+
+        assert READ_ONLY_ENV_VAR == "COACH_MCP_READ_ONLY"
+        db_path = tmp_path / "coach_env_test.db"
+        monkeypatch.setenv("COACH_DB_PATH", str(db_path))
+
+        monkeypatch.delenv("COACH_MCP_READ_ONLY", raising=False)
+        cfg = config_from_env()
+        assert cfg.db_path == db_path
+        assert cfg.read_only is False
+
+        for value, expected in (("1", True), ("0", False), ("", False), ("true", False)):
+            monkeypatch.setenv("COACH_MCP_READ_ONLY", value)
+            assert config_from_env().read_only is expected, value
+
+    def test_create_mcp_server_without_config_uses_env(self, tmp_path, monkeypatch):
+        from modules.coach import init_database as init_coach_database
+        from modules.db import DbAccessor
+
+        db_path = tmp_path / "coach_env_server.db"
+        init_coach_database(DbAccessor(db_path))
+        monkeypatch.setenv("COACH_DB_PATH", str(db_path))
+        monkeypatch.setenv("COACH_MCP_READ_ONLY", "1")
+        tools = extract_tools(create_mcp_server())
+        with pytest.raises((PermissionError, ValueError), match="COACH_MCP_READ_ONLY"):
+            tools["set_workout_plan"](date="2030-01-05", plan=_ro_plan())
+
+        monkeypatch.delenv("COACH_MCP_READ_ONLY")
+        tools = extract_tools(create_mcp_server())
+        assert tools["set_workout_plan"](date="2030-01-05", plan=_ro_plan())["success"] is True
+
+    def test_default_db_path_when_unset(self, monkeypatch):
+        from coach_mcp.server import _DEFAULT_DB_PATH, config_from_env
+
+        monkeypatch.delenv("COACH_DB_PATH", raising=False)
+        monkeypatch.delenv("COACH_MCP_READ_ONLY", raising=False)
+        assert config_from_env().db_path == _DEFAULT_DB_PATH

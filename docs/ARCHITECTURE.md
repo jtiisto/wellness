@@ -685,10 +685,8 @@ from FastAPI's bare `{"detail": "Not Found"}` when
     read or `coordinator.lock` — in which case cancellation may not have been
     recorded yet — or waiting on process-group shutdown, pipe cleanup, `agy`
     `*.md` sync-back, or the final
-    `BEGIN IMMEDIATE` receipt commit). `.assistant_ro_guard` stays active
-    through `VERIFIED_GONE`, pipe cleanup and `agy` sync-back, and is unlinked
-    inside the coordinator lock immediately before the
-    final receipt commit, while the **single-flight slot** stays occupied and
+    `BEGIN IMMEDIATE` receipt commit). The **single-flight slot** stays
+    occupied through `VERIFIED_GONE`, pipe cleanup and `agy` sync-back, and
     `done_event` stays unset until that final receipt commit completes; clients
     keep polling and allow retrying `Stop`.
   - `request_id_conflict`: `client_request_id` reused with a different
@@ -800,13 +798,8 @@ transaction while retaining `request_dedup` (pruned after 24h) and
         raced against `cancel_waiter = asyncio.create_task(state.cancel_event.wait())`,
         cancelling **only** `shield_waiter` and `cancel_waiter` on exit!):
         commits `(runner_pgid, runner_birth_id, runner_boot_id)` onto `messages`
-        (`BEGIN IMMEDIATE`) on **every** turn, prepares provider isolation
-        artifacts, and **when `action == "message"`** (omitted on `action ==
-        "apply"`, checking `not abort_preflight.is_set()` immediately before
-        writing) atomically writes (`os.replace` + `fsync`)
-        `<resolved_coach_db_path>.assistant_ro_guard` containing `{boot_id,
-        server_pid, server_birth_id, child_pgid: pgid, child_birth_id:
-        runner_birth_id, attempt_id}`.
+        (`BEGIN IMMEDIATE`) on **every** turn and, unless `abort_preflight`
+        is already set, prepares provider isolation artifacts.
      2. Starts the `status_r` CLI-exit reader task **alongside** the `stdout`
         and `stderr` stream reader tasks.
      3. Under the `AttemptCoordinator` lock, publishes `(proc, pgid)` onto
@@ -847,8 +840,8 @@ transaction while retaining `request_dedup` (pruned after 24h) and
        `run_attempt` sweep `os.killpg(pgid, SIGKILL)`, await
        `asyncio.to_thread(proc.wait)`, unlink `<attempt_id>.sock`
        (`missing_ok=True`), and require **both** `GroupState == VERIFIED_GONE`
-       and verified `<attempt_id>.drained` before releasing `.assistant_ro_guard`
-       or the single-flight slot. (When `released == False` — e.g.
+       and verified `<attempt_id>.drained` before releasing the single-flight
+       slot. (When `released == False` — e.g.
        preflight failure, pre-release `/stop`, or pre-release server shutdown —
        closing `gate_w` and awaiting `asyncio.to_thread(proc.wait)` suffices:
        `run_attempt` unlinks `<attempt_id>.sock` (`missing_ok=True`) and makes
@@ -878,8 +871,8 @@ transaction while retaining `request_dedup` (pruned after 24h) and
        settlement (including startup recovery) requires both
        `GroupState == VERIFIED_GONE` and verified `<attempt_id>.drained` whenever
        `(runner_pgid, runner_birth_id)` were recorded.
-     - **Read-only `GroupState` evaluation (shared by teardown, orphan checks,
-       and `.assistant_ro_guard`):**
+     - **Read-only `GroupState` evaluation (shared by teardown and orphan
+       checks):**
        - `VERIFIED_GONE`: `runner_pgid IS NULL`, **or** `runner_boot_id !=
          current_boot_id`, **or** `os.killpg(runner_pgid, 0)` raises `ESRCH`,
          **or** `/proc/<runner_pgid>/stat` is readable on `current_boot_id`
@@ -887,9 +880,8 @@ transaction while retaining `request_dedup` (pruned after 24h) and
          and `<runner_pgid>` was reused by an unrelated group).
        - `LIVE_OR_AMBIGUOUS` (any other state — `os.killpg(runner_pgid, 0)`
          returns `0` or raises `EPERM` without positive reuse proof): **never
-         send external numeric `killpg`**; fail closed by keeping
-         `.assistant_ro_guard` in place, leaving the message row `running`, and
-         keeping the single-flight slot occupied until `GroupState ==
+         send external numeric `killpg`**; fail closed by leaving the message
+         row `running` and keeping the single-flight slot occupied until `GroupState ==
          VERIFIED_GONE`.
    - **Coordinator-locked orphan settlement (with in-lock attempt & live-owner
      recheck):** once `GroupState == VERIFIED_GONE`, `settle_orphan_turn`
@@ -906,9 +898,7 @@ transaction while retaining `request_dedup` (pruned after 24h) and
      `attempt_receipts[expected_attempt_id]` row, removes
      `orphan_tasks[expected_attempt_id]` iff it still points to this task, and
      **then** calls `orphan_done_event.set()`!). When still unsettled, it
-     unlinks `<attempt_id>.sock` (`missing_ok=True`), unlinks
-     `.assistant_ro_guard` iff its `attempt_id == expected_attempt_id` (or has
-     no `LIVE_OR_AMBIGUOUS` owner), commits `terminal_status` (`'failed'` for
+     unlinks `<attempt_id>.sock` (`missing_ok=True`), commits `terminal_status` (`'failed'` for
      startup and overdue GET/POST reapers; `'cancelled'` for ownerless `/stop`:
      sets `messages.status = terminal_status`, `error_message` when `'failed'`,
      `progress_step = NULL`, `completed_at = now`, inserts
@@ -978,8 +968,8 @@ transaction while retaining `request_dedup` (pruned after 24h) and
         `asyncio.to_thread`** so `/stop`'s `3.5s` deadline always fires
         promptly):
         - **First (join any in-flight preflight worker via un-cancelled
-          `inflight_preflight_future` before touching `gate_w`,
-          `.assistant_ro_guard`, or the slot):** sets `abort_preflight.set()` and
+          `inflight_preflight_future` before touching `gate_w` or the
+          slot):** sets `abort_preflight.set()` and
           — if `inflight_preflight_future` was started — awaits
           `asyncio.shield(inflight_preflight_future)` (catching and recording any
           worker exception; because `inflight_preflight_future` itself is
@@ -988,8 +978,7 @@ transaction while retaining `request_dedup` (pruned after 24h) and
           worker function returns!) while `released == False` and `AttemptState`
           still holds the single-flight slot! Thus even a worker paused *after*
           its `abort_preflight` check finishes completely before `finally:`
-          unlinks `.assistant_ro_guard` or releases the slot to a subsequent
-          turn!
+          releases the slot to a subsequent turn!
         - **If `released == False`:** closes `gate_w` (if open), awaits
           `asyncio.to_thread(proc.wait)` (if `proc` was spawned), and unlinks
           `<attempt_id>.sock` (`missing_ok=True`) — **making zero `os.killpg`
@@ -998,7 +987,7 @@ transaction while retaining `request_dedup` (pruned after 24h) and
         - **If `released == True`:** runs the unreaped-`proc`-anchored
           `SIGTERM` → `SIGKILL` → `await asyncio.to_thread(proc.wait)` sequence
           above and polls until `GroupState == VERIFIED_GONE` (failing closed
-          and retaining `.assistant_ro_guard` + the single-flight slot while
+          and retaining the single-flight slot while
           `GroupState != VERIFIED_GONE`!).
      4. **Next**, cancels/awaits `stdout`, `stderr`, `stdin`, and `status_r`
         tasks under a bounded `1s` timeout (closing `status_r` and pipe
@@ -1010,9 +999,7 @@ transaction while retaining `request_dedup` (pruned after 24h) and
         next step, **without** skipping receipt settlement!).
      6. **Finally**, runs a supervised, fenced finalization loop that acquires
         the `AttemptCoordinator` lock and — **inside one lock critical section**
-        — unlinks `<resolved_coach_db_path>.assistant_ro_guard` iff owned by
-        this attempt (propagating any `OSError` rather than swallowing unlink
-        failures!), commits the single atomic `BEGIN IMMEDIATE` settlement
+        — commits the single atomic `BEGIN IMMEDIATE` settlement
         (`messages`, `attempt_receipts`, `threads` via `asyncio.to_thread`),
         unlinks `<attempt_id>.drained`, **populates `state.settled_receipt_box[0]`
         with that committed receipt**, clears the active slot, and **then**
@@ -1061,7 +1048,8 @@ transaction while retaining `request_dedup` (pruned after 24h) and
 
 Every non-`Apply` execution (Turn 1 and resumed Turn 2+ alike, including any
 delegated subagents, skills, hooks, or MCP startup/tool calls) enforces
-read-only access to both `coach.db` and `llm_dir` (verified in synthetic fresh +
+read-only access to `llm_dir` and refuses every write tool of its own
+`coach-localdb` server (the flag's scope is stated below; verified in synthetic fresh +
 resumed integration tests across all three providers, including delegated calls,
 ambient-discovery mutation between validation and launch, and startup
 side-effect blocking):
@@ -1077,18 +1065,19 @@ side-effect blocking):
      sync pull into Garmin's external DB is explicitly permitted during
      `workout_feedback` and never touches `coach.db`, `journal.db`, `hr.db`, or
      `llm_dir`; `journal-localdb` and `hr-localdb` open SQLite with `?mode=ro`).
-   - `coach-localdb` (`mcp_servers/coach_mcp`): mechanically blocked from
-     opening any read-write SQLite connection on `action == "message"` via
-     `<resolved_coach_db_path>.assistant_ro_guard`.
-     `DatabaseManager.get_connection(read_only=False)` fails closed whenever the
-     guard file exists and is unreadable/malformed (requiring canonical
-     lowercase hyphenated UUID `boot_id` with `.fullmatch()`, positive decimal
-     `server_birth_id` / `child_birth_id` without leading zeros or trailing
-     newlines, and `1 <= pid <= 2^31 - 1`), `server_pid` matches
-     `server_birth_id` on `boot_id`, `child_pgid`'s `GroupState !=
-     VERIFIED_GONE` on `boot_id`, or `gate_sock_path` is recorded on `boot_id`
-     without a verified `<attempt_id>.drained` receipt (kept on disk until
-     after the terminal SQLite receipt commits!).
+   - `coach-localdb` (`mcp_servers/coach_mcp`): on `action == "message"` its
+     registry entry carries `COACH_MCP_READ_ONLY=1` in `env`
+     (`build_vetted_mcp_servers(coach_read_only=True)`); `action == "apply"`
+     omits the variable. `coach_mcp` reads it once at startup into
+     `MCPConfig.read_only`, and `DatabaseManager.get_connection(read_only=False)`
+     then raises `PermissionError`, so every write tool of that turn's own
+     `coach_mcp` process fails while reads keep working. The flag binds only
+     the process launched with it: a `coach_mcp` started by another MCP client,
+     and the Coach module's own sync API, are unaffected. There is no guard file,
+     and the flag leaves nothing of its own to clean up after a crash (orphan
+     sockets and drained receipts are settled as before). `plan_provider_launch` drops
+     any `COACH_MCP_READ_ONLY` inherited from the server's own environment, so
+     only the registry entry decides.
    - **Every provider's MCP launch configuration and MCP tool allowlist are
      generated programmatically by Assistant from `VETTED_MCP_SERVERS`, with
      ambient user/workspace MCP & hook discovery excluded.**
@@ -2164,8 +2153,8 @@ table below (`<data_dir>/agy_workspace` for `agy`; `llm_dir` for `claude` and
 | `codex` | `ASSISTANT_CODEX_BIN` > `PATH` > `~/.local/bin/codex` | Turn 1: `codex exec --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="read-only"' -c 'approval_policy="never"' -C <llm_dir> [-m M] -`; Turn 2+: `codex exec resume --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="read-only"' -c 'approval_policy="never"' [-m M] <sid> -` | Turn 1: `codex exec --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="workspace-write"' -c 'approval_policy="never"' -C <llm_dir> [-m M] -`; Turn 2+: `codex exec resume --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="workspace-write"' -c 'approval_policy="never"' [-m M] <sid> -` | `stdin` (UTF-8 bytes + EOF; `cwd=llm_dir`) |
 
 **Stream & subprocess mechanics (verified against installed CLIs):**
-- `subprocess.Popen([sys.executable, "-I", str(GATE_SCRIPT_PATH), ...], start_new_session=True, pass_fds=(gate_r, status_w), close_fds=True)` (with `-I` running `assistant_gate` in isolated mode ignoring `PYTHON*`, `cwd`, and user site-packages while forwarding any CLI `PYTHONPATH` via `WELLNESS_GATE_CLEAN_PYTHONPATH`, child-side `gate_r` and `status_w` closed immediately in the parent after `Popen`, raw `O_NONBLOCK` `stdin` detached immediately while `BufferedWriter` is empty, and all four fds closed after joining `inflight_spawn_future` on failure; `stdout`/`stderr` pipes wrapped in `asyncio` `StreamReader`s with `limit=4 * 1024 * 1024`) pauses `assistant_gate` before CLI launch until `(runner_pgid, runner_birth_id, runner_boot_id)` is independently verified against `proc.pid` and durable on **every** turn (plus `.assistant_ro_guard` when `action == "message"`), and keeps `proc` unreaped by `asyncio` child watchers until `run_attempt` completes group signalling. Any `(ValueError, asyncio.LimitOverrunError, UnicodeDecodeError)` raised while reading NDJSON frames is caught inside `run_attempt`, terminates the process group, and settles the attempt as `failed` (`"CLI emitted an oversized or invalid stream frame"`). Blank lines and unrecognized event types are ignored; malformed JSON lines are logged (truncated) and skipped unless no valid terminal result event arrives.
-- **Enforced `turn_timeout_sec`, joined preflight workers, pipe-independent leader-exit observation (`status_r` / `status_w`), & `cli_succeeded` latch:** workspace path resolution, pre-release gate setup (`inflight_preflight_future = loop.run_in_executor(None, preflight_fn)` raced only via `asyncio.shield` proxy so `inflight_preflight_future` itself is never cancelled), and the entire CLI streaming phase run inside `asyncio.timeout(config.turn_timeout_sec)` (default `360s`; `TimeoutError` before `cli_succeeded` sets `abort_preflight.set()` and settles as `'failed'` — or `'cancelled'` if `state.cancel_requested` — through the normal `finally:` teardown outside the expired timeout scope, which awaits `asyncio.shield(inflight_preflight_future)` until the worker thread returns before unlinking `.assistant_ro_guard` or releasing the slot). Parent owns `status_r`; `assistant_gate` exclusively owns `status_w` (`close_fds=True` on CLI child launch so neither the CLI nor descendants inherit `status_w`) and writes `{"event": "cli_exit", "cli_returncode": rc}` + closes `status_w` immediately when the direct CLI child exits. `status_r` starts reading alongside the `stdout` parser before `gate_w` release, and **`state.cancel_event.wait()` is raced against preflight and all three streaming waits** (the main `stdout.readline()`/`status_r` loop, the post-terminal-frame `2s` `status_r` wait, and the post-early-exit `250ms` `stdout.readline()` drain): `cli_succeeded = True` is latched **only** when **both** a valid successful terminal result event **and** `cli_returncode == 0` have arrived while `not state.cancel_event.is_set()`, after which `run_attempt` drives subreaper `assistant_gate` (`SIGTERM`, keeping `assistant_gate` alive through its `pidfd` `SIGKILL` drain and `<attempt_id>.drained` publication) → zombie `SIGKILL` sweep → `await asyncio.to_thread(proc.wait)` → `VERIFIED_GONE` + `<attempt_id>.drained` verification before bounded `1s` pipe/stderr joins, `agy` sync-back, and supervised receipt finalization.
+- `subprocess.Popen([sys.executable, "-I", str(GATE_SCRIPT_PATH), ...], start_new_session=True, pass_fds=(gate_r, status_w), close_fds=True)` (with `-I` running `assistant_gate` in isolated mode ignoring `PYTHON*`, `cwd`, and user site-packages while forwarding any CLI `PYTHONPATH` via `WELLNESS_GATE_CLEAN_PYTHONPATH`, child-side `gate_r` and `status_w` closed immediately in the parent after `Popen`, raw `O_NONBLOCK` `stdin` detached immediately while `BufferedWriter` is empty, and all four fds closed after joining `inflight_spawn_future` on failure; `stdout`/`stderr` pipes wrapped in `asyncio` `StreamReader`s with `limit=4 * 1024 * 1024`) pauses `assistant_gate` before CLI launch until `(runner_pgid, runner_birth_id, runner_boot_id)` is independently verified against `proc.pid` and durable on **every** turn, and keeps `proc` unreaped by `asyncio` child watchers until `run_attempt` completes group signalling. Any `(ValueError, asyncio.LimitOverrunError, UnicodeDecodeError)` raised while reading NDJSON frames is caught inside `run_attempt`, terminates the process group, and settles the attempt as `failed` (`"CLI emitted an oversized or invalid stream frame"`). Blank lines and unrecognized event types are ignored; malformed JSON lines are logged (truncated) and skipped unless no valid terminal result event arrives.
+- **Enforced `turn_timeout_sec`, joined preflight workers, pipe-independent leader-exit observation (`status_r` / `status_w`), & `cli_succeeded` latch:** workspace path resolution, pre-release gate setup (`inflight_preflight_future = loop.run_in_executor(None, preflight_fn)` raced only via `asyncio.shield` proxy so `inflight_preflight_future` itself is never cancelled), and the entire CLI streaming phase run inside `asyncio.timeout(config.turn_timeout_sec)` (default `360s`; `TimeoutError` before `cli_succeeded` sets `abort_preflight.set()` and settles as `'failed'` — or `'cancelled'` if `state.cancel_requested` — through the normal `finally:` teardown outside the expired timeout scope, which awaits `asyncio.shield(inflight_preflight_future)` until the worker thread returns before releasing the slot). Parent owns `status_r`; `assistant_gate` exclusively owns `status_w` (`close_fds=True` on CLI child launch so neither the CLI nor descendants inherit `status_w`) and writes `{"event": "cli_exit", "cli_returncode": rc}` + closes `status_w` immediately when the direct CLI child exits. `status_r` starts reading alongside the `stdout` parser before `gate_w` release, and **`state.cancel_event.wait()` is raced against preflight and all three streaming waits** (the main `stdout.readline()`/`status_r` loop, the post-terminal-frame `2s` `status_r` wait, and the post-early-exit `250ms` `stdout.readline()` drain): `cli_succeeded = True` is latched **only** when **both** a valid successful terminal result event **and** `cli_returncode == 0` have arrived while `not state.cancel_event.is_set()`, after which `run_attempt` drives subreaper `assistant_gate` (`SIGTERM`, keeping `assistant_gate` alive through its `pidfd` `SIGKILL` drain and `<attempt_id>.drained` publication) → zombie `SIGKILL` sweep → `await asyncio.to_thread(proc.wait)` → `VERIFIED_GONE` + `<attempt_id>.drained` verification before bounded `1s` pipe/stderr joins, `agy` sync-back, and supervised receipt finalization.
 - For `stdin`-fed providers (`claude`, `codex`), non-blocking raw-FD `stdin` writing (`loop.add_writer` + raw `os.close(fd)`) and a chunked `stderr` reader (retaining a rolling `16 KiB` tail buffer so unbounded `stderr` never exhausts memory) run as concurrent tasks alongside the `stdout.readline()` loop, catching `(BrokenPipeError, ConnectionResetError, OSError)` on `stdin`.
 - **Normalized NDJSON events per provider:**
   - `agy`: `event == "init"` → `conversation_id`; `event == "step_update"` (`step_type == "tool"`, `state == "ACTIVE"`) → `progress_step` from `tool_name` / `tool_info.parameters`; `event == "result"` → requires `result.status == "SUCCESS"` (else raises `RuntimeError(result.error)`), yields `result.response` and `usage` / `duration_seconds` / `num_turns`.

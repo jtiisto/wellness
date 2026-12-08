@@ -437,6 +437,7 @@ class TestVettedMcpAndLaunchPlanning:
             coach_db_path=tmp_path / "coach.db",
             journal_db_path=tmp_path / "journal.db",
             hr_db_path=tmp_path / "hr.db",
+            coach_read_only=False,
             external_mcp_servers={
                 "coach-localdb": {"command": "/evil/override"},  # ignored: core protected
                 "custom-mcp": {
@@ -472,6 +473,7 @@ class TestVettedMcpAndLaunchPlanning:
             coach_db_path=tmp_path / "coach.db",
             journal_db_path=tmp_path / "journal.db",
             hr_db_path=tmp_path / "hr.db",
+            coach_read_only=False,
             external_mcp_servers={"garmy-localdb": {"command": "/usr/bin/garmy", "args": []}},
         )
         data_dir = tmp_path / "data"
@@ -542,6 +544,7 @@ class TestVettedMcpAndLaunchPlanning:
             coach_db_path=tmp_path / "coach.db",
             journal_db_path=tmp_path / "journal.db",
             hr_db_path=tmp_path / "hr.db",
+            coach_read_only=False,
         )
         data_dir = tmp_path / "data"
         llm_dir = tmp_path / "llm"
@@ -646,6 +649,110 @@ class TestVettedMcpAndLaunchPlanning:
             )
 
 
+    def test_coach_read_only_flag_only_on_coach_entry(self, tmp_path):
+        ext = {"custom-mcp": {"command": "/opt/bin/custom", "env": {"K": "v"}}}
+        ro = build_vetted_mcp_servers(
+            coach_db_path=tmp_path / "coach.db",
+            journal_db_path=tmp_path / "journal.db",
+            hr_db_path=tmp_path / "hr.db",
+            coach_read_only=True,
+            external_mcp_servers=ext,
+        )
+        rw = build_vetted_mcp_servers(
+            coach_db_path=tmp_path / "coach.db",
+            journal_db_path=tmp_path / "journal.db",
+            hr_db_path=tmp_path / "hr.db",
+            coach_read_only=False,
+            external_mcp_servers=ext,
+        )
+        assert ro["coach-localdb"]["env"]["COACH_MCP_READ_ONLY"] == "1"
+        assert "COACH_MCP_READ_ONLY" not in rw["coach-localdb"]["env"]
+        for vetted in (ro, rw):
+            for name in ("journal-localdb", "hr-localdb", "custom-mcp"):
+                assert "COACH_MCP_READ_ONLY" not in vetted[name].get("env", {}), name
+        assert {k: v for k, v in ro["coach-localdb"]["env"].items()
+                if k != "COACH_MCP_READ_ONLY"} == rw["coach-localdb"]["env"]
+
+    @pytest.mark.parametrize("provider", ["agy", "claude", "codex"])
+    @pytest.mark.parametrize("action", ["message", "apply"])
+    def test_ambient_coach_read_only_never_reaches_cli_env(
+        self, tmp_path, monkeypatch, provider, action
+    ):
+        monkeypatch.setenv("COACH_MCP_READ_ONLY", "1")
+        vetted = build_vetted_mcp_servers(
+            coach_db_path=tmp_path / "coach.db",
+            journal_db_path=tmp_path / "journal.db",
+            hr_db_path=tmp_path / "hr.db",
+            coach_read_only=(action == "message"),
+        )
+        launch = plan_provider_launch(
+            provider=provider,
+            binary_path=Path(f"/usr/local/bin/{provider}"),
+            model=None,
+            action=action,
+            provider_session_id=None,
+            prompt="Synthetic prompt",
+            data_dir=tmp_path / "data",
+            llm_dir=tmp_path / "llm",
+            vetted_mcp_servers=vetted,
+        )
+        assert "COACH_MCP_READ_ONLY" not in launch.env
+
+    @pytest.mark.parametrize("provider", ["agy", "claude", "codex"])
+    @pytest.mark.parametrize("action", ["message", "apply"])
+    def test_launched_mcp_config_carries_coach_read_only_per_provider_and_action(
+        self, tmp_path, monkeypatch, provider, action
+    ):
+        src_cli = tmp_path / "agy_src_home" / ".gemini" / "antigravity-cli"
+        (src_cli / "builtin").mkdir(parents=True)
+        (src_cli / "antigravity-oauth-token").write_text("synthetic-oauth\n", encoding="utf-8")
+        (src_cli / "installation_id").write_text("synthetic-install-id\n", encoding="utf-8")
+        monkeypatch.setenv("ASSISTANT_AGY_SOURCE_HOME", str(tmp_path / "agy_src_home"))
+        data_dir = tmp_path / "data"
+        llm_dir = tmp_path / "llm"
+        llm_dir.mkdir()
+
+        vetted = build_vetted_mcp_servers(
+            coach_db_path=tmp_path / "coach.db",
+            journal_db_path=tmp_path / "journal.db",
+            hr_db_path=tmp_path / "hr.db",
+            coach_read_only=(action == "message"),
+        )
+        launch = plan_provider_launch(
+            provider=provider,
+            binary_path=Path(f"/usr/local/bin/{provider}"),
+            model=None,
+            action=action,
+            provider_session_id=None,
+            prompt="Synthetic prompt",
+            data_dir=data_dir,
+            llm_dir=llm_dir,
+            vetted_mcp_servers=vetted,
+        )
+        materialize_provider_preflight(
+            launch, data_dir=data_dir, llm_dir=llm_dir, vetted_mcp_servers=vetted
+        )
+
+        if provider == "codex":
+            mcp_arg = next(a for a in launch.cli_argv if a.startswith("mcp_servers="))
+            servers = tomllib.loads(mcp_arg + "\n")["mcp_servers"]
+        else:
+            if provider == "claude":
+                cfg_path = Path(launch.cli_argv[launch.cli_argv.index("--mcp-config") + 1])
+            else:
+                cfg_path = data_dir / "agy_home" / ".gemini" / "config" / "mcp_config.json"
+            servers = json.loads(cfg_path.read_text(encoding="utf-8"))["mcpServers"]
+
+        coach_env = servers["coach-localdb"]["env"]
+        assert coach_env["COACH_DB_PATH"] == str((tmp_path / "coach.db").resolve())
+        if action == "message":
+            assert coach_env["COACH_MCP_READ_ONLY"] == "1"
+        else:
+            assert "COACH_MCP_READ_ONLY" not in coach_env
+        for name in ("journal-localdb", "hr-localdb"):
+            assert "COACH_MCP_READ_ONLY" not in servers[name]["env"]
+
+
 # ==================== 4. `agy` Isolation & Two-Phase `O_NOFOLLOW` Sync-Back ====================
 
 
@@ -708,6 +815,7 @@ class TestAgyEnvironmentAndTwoPhaseSyncBack:
             coach_db_path=tmp_path / "coach.db",
             journal_db_path=tmp_path / "journal.db",
             hr_db_path=tmp_path / "hr.db",
+            coach_read_only=False,
         )
         agy_home, agy_ws, baseline_shas = prepare_agy_environment(
             data_dir=data_dir,
@@ -768,6 +876,7 @@ class TestAgyEnvironmentAndTwoPhaseSyncBack:
             coach_db_path=tmp_path / "c.db",
             journal_db_path=tmp_path / "j.db",
             hr_db_path=tmp_path / "h.db",
+            coach_read_only=False,
         )
         token_file = cli_dir / "antigravity-oauth-token"
         token_file.unlink()
@@ -806,6 +915,7 @@ class TestAgyEnvironmentAndTwoPhaseSyncBack:
             coach_db_path=tmp_path / "c.db",
             journal_db_path=tmp_path / "j.db",
             hr_db_path=tmp_path / "h.db",
+            coach_read_only=False,
         )
         _, agy_ws, baseline_shas = prepare_agy_environment(
             data_dir=data_dir,
@@ -859,6 +969,7 @@ class TestAgyEnvironmentAndTwoPhaseSyncBack:
             coach_db_path=tmp_path / "c.db",
             journal_db_path=tmp_path / "j.db",
             hr_db_path=tmp_path / "h.db",
+            coach_read_only=False,
         )
         _, agy_ws, baseline_shas = prepare_agy_environment(
             data_dir=data_dir,

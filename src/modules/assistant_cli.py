@@ -77,14 +77,21 @@ def resolve_llm_dir() -> Path:
     return Path(os.path.abspath(str(PROJECT_ROOT.parent)))
 
 
+COACH_READ_ONLY_ENV_VAR = "COACH_MCP_READ_ONLY"
+
+
 def build_vetted_mcp_servers(
     *,
     coach_db_path: Path,
     journal_db_path: Path,
     hr_db_path: Path,
+    coach_read_only: bool,
     external_mcp_servers: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Construct canonical `VETTED_MCP_SERVERS` map for all three CLI adapters.
+
+    `coach_read_only` adds `COACH_MCP_READ_ONLY=1` to the `coach-localdb` env
+    (omitted, never `"0"`, when false).
 
     Uses `os.path.abspath(sys.executable)` rather than `.resolve()` so virtualenv
     `bin/python` symlinks stay intact and keep `pyvenv.cfg` / `fastmcp` active.
@@ -124,6 +131,8 @@ def build_vetted_mcp_servers(
             },
         },
     }
+    if coach_read_only:
+        registry["coach-localdb"]["env"][COACH_READ_ONLY_ENV_VAR] = "1"
     if external_mcp_servers:
         for name, spec in external_mcp_servers.items():
             if name in registry:
@@ -1092,6 +1101,8 @@ def plan_provider_launch(
 ) -> PlannedCliLaunch:
     """Pure computation of CLI argv/env/cwd/stdin (no filesystem writes)."""
     base_env = os.environ.copy()
+    # Only the coach-localdb registry entry decides the Coach read-only flag.
+    base_env.pop(COACH_READ_ONLY_ENV_VAR, None)
     cli_bin = str(binary_path)
 
     if provider == "agy":

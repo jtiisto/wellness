@@ -1,7 +1,7 @@
 """End-to-end API integration tests for all 13 `/api/assistant/*` endpoints.
 
 Exercises the real `assistant_gate.py` subreaper subprocesses, pipes, UNIX
-control sockets, `.assistant_ro_guard` Coach MCP write blocking, isolated
+control sockets, `COACH_MCP_READ_ONLY` Coach MCP write blocking, isolated
 `agy_home` / `agy_workspace` two-phase markdown sync-back, `request_dedup`-first
 immutable `201` receipts, attempt-bound `/retry` and `/fork`, `/stop` lookup
 precedence, and `WELLNESS_DISABLED_MODULES=assistant` router unmounting.
@@ -301,7 +301,10 @@ _FAKE_CLI_SOURCE = textwrap.dedent(
         from coach_mcp.exercise_registry import ExerciseRegistry
         from coach_mcp.tools_plans import PlanTools
 
-        cfg = MCPConfig.from_db_path(Path(coach_env["COACH_DB_PATH"]))
+        cfg = MCPConfig.from_db_path(
+            Path(coach_env["COACH_DB_PATH"]),
+            read_only=coach_env.get("COACH_MCP_READ_ONLY") == "1",
+        )
         dbm = DatabaseManager(cfg)
         reg = ExerciseRegistry()
         with dbm.get_connection(read_only=True) as conn:
@@ -309,7 +312,7 @@ _FAKE_CLI_SOURCE = textwrap.dedent(
         return dbm, PlanTools(dbm, reg, cfg), coach_env
 
 
-    def _probe_ro_guard(mcp_servers: dict) -> dict:
+    def _probe_coach_read_only(mcp_servers: dict) -> dict:
         dbm, _, coach_env = _load_coach_tools(mcp_servers)
         ro_read_ok = False
         with dbm.get_connection(read_only=True) as conn:
@@ -325,26 +328,31 @@ _FAKE_CLI_SOURCE = textwrap.dedent(
             direct_blocked = True
             direct_err = str(exc)
 
-        # Also probe from a child subprocess in the same process group (MCP / subagent).
+        # Also probe from a child launched the way a merging CLI launches the MCP process.
         child_code = (
-            "import sys; from pathlib import Path; "
-            f"sys.path.insert(0, {coach_env['PYTHONPATH']!r}); "
-            "from coach_mcp.config import MCPConfig; "
+            "from coach_mcp.server import config_from_env; "
             "from coach_mcp.database import DatabaseManager; "
-            f"dbm = DatabaseManager(MCPConfig.from_db_path(Path({coach_env['COACH_DB_PATH']!r}))); "
-            "dbm.get_connection(read_only=False).__enter__()"
+            "DatabaseManager(config_from_env()).get_connection(read_only=False).__enter__()"
         )
         proc = subprocess.run(
             [sys.executable, "-c", child_code],
             capture_output=True,
             text=True,
+            cwd=mcp_servers["coach-localdb"].get("cwd"),
+            env={**os.environ, **coach_env},
         )
-        child_blocked = proc.returncode != 0 and "PermissionError" in proc.stderr
+        child_blocked = proc.returncode != 0
+        if child_blocked and not (
+            "PermissionError" in proc.stderr and "COACH_MCP_READ_ONLY" in proc.stderr
+        ):
+            raise RuntimeError(f"Coach child probe failed unexpectedly: {proc.stderr[-2000:]}")
         return {
             "ro_read_ok": ro_read_ok,
             "direct_blocked": direct_blocked,
             "direct_err": direct_err,
             "child_blocked": child_blocked,
+            "child_returncode": proc.returncode,
+            "child_stderr": proc.stderr[-2000:],
         }
 
 
@@ -407,8 +415,8 @@ _FAKE_CLI_SOURCE = textwrap.dedent(
             )
 
         ro_result = None
-        if step.get("probe_ro_guard"):
-            ro_result = _probe_ro_guard(mcp_servers)
+        if step.get("probe_coach_read_only"):
+            ro_result = _probe_coach_read_only(mcp_servers)
 
         if step.get("workspace_write_relpath"):
             target = Path.cwd() / step["workspace_write_relpath"]
@@ -1164,7 +1172,7 @@ class TestMultiTurnWorkflowAcrossProviders:
 
 class TestMechanicalReadOnlyBoundaryAndAmbientIsolation:
     @pytest.mark.parametrize("provider", ["agy", "claude", "codex"])
-    def test_ro_guard_blocks_coach_writes_on_turn1_and_resumed_turn2_and_agy_never_syncs_back(
+    def test_coach_read_only_blocks_coach_writes_on_turn1_and_resumed_turn2_and_agy_never_syncs_back(
         self,
         provider: str,
         test_app,
@@ -1180,7 +1188,7 @@ class TestMechanicalReadOnlyBoundaryAndAmbientIsolation:
         for turn_idx in (1, 2):
             step: dict[str, Any] = {
                 "session_id": f"{provider}-ro-sid",
-                "probe_ro_guard": True,
+                "probe_coach_read_only": True,
                 "response": f"Read-only proposal turn {turn_idx} for 2030-01-20.\n\n[proposal]",
             }
             if provider == "agy":
@@ -1228,8 +1236,9 @@ class TestMechanicalReadOnlyBoundaryAndAmbientIsolation:
             assert probe is not None, f"Turn {idx + 1} missing ro_probe"
             assert probe["ro_read_ok"] is True
             assert probe["direct_blocked"] is True
-            assert "read-only during Assistant proposal turn" in probe["direct_err"]
+            assert "COACH_MCP_READ_ONLY" in probe["direct_err"]
             assert probe["child_blocked"] is True
+            assert inv["mcp_servers"]["coach-localdb"]["env"]["COACH_MCP_READ_ONLY"] == "1"
 
             if provider == "agy":
                 assert "--dangerously-skip-permissions" not in inv["argv"]
@@ -1255,8 +1264,80 @@ class TestMechanicalReadOnlyBoundaryAndAmbientIsolation:
 
         # Verify agy_workspace edits on action == "message" were NEVER synced back to llm_dir!
         assert (llm_workspace / "plans" / "program.md").read_text(encoding="utf-8") == original_md
-        # And after settlement, .assistant_ro_guard was unlinked so normal writes work again.
-        assert not Path(str(tmp_coach_db.resolve()) + ".assistant_ro_guard").exists()
+        # No legacy guard file is ever written next to coach.db.
+        assert not list(tmp_coach_db.resolve().parent.glob("*.assistant_ro_guard"))
+
+    @pytest.mark.parametrize("provider", ["agy", "claude", "codex"])
+    def test_apply_turn_launches_coach_mcp_without_read_only_flag(
+        self,
+        provider: str,
+        test_app,
+        cli_harness: FakeCliHarness,
+        llm_workspace: Path,
+        tmp_coach_db: Path,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        # An ambient flag in the server's env must not reach the Apply turn's coach_mcp.
+        monkeypatch.setenv("COACH_MCP_READ_ONLY", "1")
+        _seed_coach_workout_on_date(tmp_coach_db, "2030-01-20")
+        cli_harness.enqueue(
+            {
+                "session_id": f"{provider}-apply-sid",
+                "probe_coach_read_only": True,
+                "response": "Proposal: add a session on 2030-01-24.\n\n[proposal]",
+            },
+            {
+                "probe_coach_read_only": True,
+                "coach_set": {"date": "2030-01-24", "day_name": "Applied Session"},
+                "response": "Applied 2030-01-24.",
+            },
+        )
+
+        async def _scenario():
+            coord = _extract_coordinator(test_app)
+            try:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=test_app),
+                    base_url="http://testserver",
+                ) as ac:
+                    r1 = await ac.post(
+                        "/api/assistant/threads",
+                        json={"provider": provider, "message": "Plan 2030-01-24."},
+                    )
+                    assert r1.status_code == 201
+                    tid = r1.json()["thread_id"]
+                    await _wait_until_attempt_terminal(ac, r1.json()["attempt_id"])
+                    prop_id = (await ac.get(f"/api/assistant/threads/{tid}")).json()[
+                        "proposal_message_id"
+                    ]
+                    r2 = await ac.post(
+                        f"/api/assistant/threads/{tid}/messages",
+                        json={"action": "apply", "proposal_message_id": prop_id},
+                    )
+                    assert r2.status_code == 201
+                    settled = await _wait_until_attempt_terminal(ac, r2.json()["attempt_id"])
+                    assert settled["status"] == "completed"
+            finally:
+                if coord is not None:
+                    await coord.shutdown()
+
+        _run_async(_scenario())
+
+        msg_inv, apply_inv = cli_harness.invocations()
+        assert msg_inv["mcp_servers"]["coach-localdb"]["env"]["COACH_MCP_READ_ONLY"] == "1"
+        assert msg_inv["ro_probe"]["direct_blocked"] is True
+        assert msg_inv["ro_probe"]["child_blocked"] is True
+
+        assert "COACH_MCP_READ_ONLY" not in apply_inv["mcp_servers"]["coach-localdb"]["env"]
+        for name in ("journal-localdb", "hr-localdb"):
+            assert "COACH_MCP_READ_ONLY" not in msg_inv["mcp_servers"][name].get("env", {})
+        probe = apply_inv["ro_probe"]
+        assert probe["ro_read_ok"] is True
+        assert probe["direct_blocked"] is False
+        assert probe["child_blocked"] is False
+        assert probe["child_returncode"] == 0, probe["child_stderr"]
+        assert apply_inv["coach_op"]["success"] is True
+        assert _coach_plan_dates(tmp_coach_db) == ["2030-01-20", "2030-01-24"]
 
     def test_ambient_discovery_mutation_between_config_validation_and_launch(
         self,
@@ -1938,7 +2019,7 @@ class TestRetryForkAndStopPrecedence:
             # Fork 3 (fork message from Fork 2 child onto agy): read-only continuation
             {
                 "session_id": "agy-fork-msg-ok",
-                "probe_ro_guard": True,
+                "probe_coach_read_only": True,
                 "response": "Read-only follow-up on agy reviewing 2030-01-22 & 2030-01-26.\n\n[proposal]",
             },
         )

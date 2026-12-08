@@ -3,7 +3,7 @@
 Implements the 13 `/api/assistant/*` endpoints, `AttemptCoordinator`
 single-flight lifecycle, shielded `admit_task` admission, subreaper-gated
 process groups (`assistant_gate.py`), mechanical read-only boundary
-(`.assistant_ro_guard` + `VETTED_MCP_SERVERS`), `turn_timeout_sec` enforcement,
+(`COACH_MCP_READ_ONLY` + `VETTED_MCP_SERVERS`), `turn_timeout_sec` enforcement,
 strict `3.5s` `/stop` budget, and `request_dedup`-first `201` receipts.
 """
 from __future__ import annotations
@@ -95,10 +95,8 @@ from .assistant_gate import (
     get_boot_id,
     read_proc_stat,
     request_orphan_gate_shutdown,
-    unlink_coach_ro_guard_if_owned,
     unlink_gate_drained_receipt,
     verify_gate_drained_receipt,
-    write_coach_ro_guard,
 )
 from .background import spawn
 from .db import DbAccessor, get_utc_now, immediate_transaction
@@ -337,9 +335,6 @@ class AttemptCoordinator:
         self._retained_tasks: set[asyncio.Task] = set()
         self._shutting_down = False
         self._shutdown_event = asyncio.Event()
-        self._server_pid = os.getpid()
-        srv_stat = read_proc_stat(self._server_pid)
-        self._server_birth_id = srv_stat.starttime if srv_stat is not None else "0"
         self._boot_id = get_boot_id()
 
     @property
@@ -404,12 +399,6 @@ class AttemptCoordinator:
         """Synchronously clean up any crashed prior-instance turn on router startup."""
         row = get_active_turn_internal(self.acc)
         if row is None:
-            try:
-                unlink_coach_ro_guard_if_owned(
-                    self.coach_db_path, "", allow_if_owner_gone=True
-                )
-            except OSError:
-                logger.warning("Startup stale read-only guard unlink failed; remaining fail-closed")
             return
 
         attempt_id = str(row["attempt_id"])
@@ -430,7 +419,7 @@ class AttemptCoordinator:
         if not self._is_orphan_verified_drained_sync(
             attempt_id, pgid, birth_id, boot_id, wait_sec=0.5 if got_gone else 0.0
         ):
-            # Fail closed: keep .assistant_ro_guard and running status until drain is proven.
+            # Fail closed: keep running status until drain is proven.
             return
 
         try:
@@ -442,7 +431,7 @@ class AttemptCoordinator:
             )
         except OSError:
             logger.exception(
-                "Startup orphan settlement aborted due to guard/socket cleanup error (%s)",
+                "Startup orphan settlement aborted due to socket cleanup error (%s)",
                 attempt_id,
             )
 
@@ -503,7 +492,7 @@ class AttemptCoordinator:
             )
         except OSError:
             logger.exception(
-                "Ownerless turn settlement deferred due to guard cleanup error (%s)",
+                "Ownerless turn settlement deferred due to socket cleanup error (%s)",
                 attempt_id,
             )
 
@@ -559,11 +548,6 @@ class AttemptCoordinator:
 
         def _cleanup_before_commit() -> None:
             sock_p.unlink(missing_ok=True)
-            unlink_coach_ro_guard_if_owned(
-                self.coach_db_path,
-                expected_attempt_id,
-                allow_if_owner_gone=True,
-            )
 
         committed, receipt = settle_orphan_in_db(
             self.acc,
@@ -661,17 +645,6 @@ class AttemptCoordinator:
         )
         agy_root_id = root_id_box[0] if root_id_box else None
         agy_dst_existed = agy_root_id is not None
-        if state.action == "message" and not abort_preflight.is_set():
-            write_coach_ro_guard(
-                self.coach_db_path,
-                boot_id=boot_id,
-                server_pid=self._server_pid,
-                server_birth_id=self._server_birth_id,
-                child_pgid=pgid,
-                child_birth_id=birth_id,
-                attempt_id=state.attempt_id,
-                gate_sock_path=self.gate_sock_path(state.attempt_id),
-            )
         return agy_baseline, agy_root_id, agy_dst_existed
 
     @staticmethod
@@ -903,7 +876,7 @@ class AttemptCoordinator:
         outcome_cli_meta: dict[str, Any] | None,
     ) -> None:
         """Supervised, fenced finalizer: keeps `active_attempt` occupied and `done_event`
-        unset until `.assistant_ro_guard` is removed and the terminal receipt commits."""
+        unset until the terminal receipt commits."""
         attempt_idx = 0
         cur_status = outcome_status
         cur_md = outcome_markdown
@@ -914,12 +887,6 @@ class AttemptCoordinator:
             retry_err: Exception | None = None
             async with self.lock:
                 try:
-                    await asyncio.to_thread(
-                        unlink_coach_ro_guard_if_owned,
-                        self.coach_db_path,
-                        state.attempt_id,
-                        unlink_corrupt=(state.action == "message"),
-                    )
                     try:
                         receipt = await asyncio.to_thread(
                             settle_attempt_tx,
@@ -1041,6 +1008,7 @@ class AttemptCoordinator:
                     coach_db_path=self.coach_db_path,
                     journal_db_path=self.journal_db_path,
                     hr_db_path=self.hr_db_path,
+                    coach_read_only=(state.action == "message"),
                     external_mcp_servers=state.external_mcp_servers,
                 )
                 launch = plan_provider_launch(
@@ -1435,7 +1403,7 @@ class AttemptCoordinator:
                         outcome_status = "failed"
                         outcome_error = str(sp_exc)
 
-            # 1. Join any in-flight preflight worker BEFORE touching gate_w, guard, or slot.
+            # 1. Join any in-flight preflight worker BEFORE touching gate_w or slot.
             if inflight_preflight_future is not None:
                 try:
                     pf_agy_shas, pf_root_id, pf_dst_existed = await asyncio.shield(
@@ -1564,10 +1532,10 @@ class AttemptCoordinator:
                     outcome_markdown or ""
                 )
 
-            # 6. Supervised, fenced guard unlink + receipt commit + slot release + done_event.
+            # 6. Supervised, fenced receipt commit + slot release + done_event.
             # If subreaper descendant drain could NOT be verified on this boot (e.g. abnormal
             # SIGKILL of assistant_gate while an out-of-pgid grandchild may still run), fail
-            # closed: retain .assistant_ro_guard and active_attempt without setting done_event.
+            # closed: retain active_attempt without setting done_event.
             if drain_verified:
                 await self._finalize_attempt_until_committed(
                     state=state,

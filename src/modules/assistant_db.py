@@ -629,10 +629,9 @@ def settle_orphan_in_db(
 ) -> tuple[bool, dict[str, Any] | None]:
     """Re-verify `messages.attempt_id == expected_attempt_id` in `BEGIN IMMEDIATE` and settle.
 
-    Executes `pre_commit_cleanup` (socket and `.assistant_ro_guard` unlink) after
-    confirming ownership inside `BEGIN IMMEDIATE` and *before* `COMMIT`, so no
-    observer can see the committed terminal receipt while the guard/socket still
-    exists. If already settled by another handler, returns `(False, existing_receipt)`.
+    Executes `pre_commit_cleanup` (socket unlink) after confirming ownership
+    inside `BEGIN IMMEDIATE` and *before* `COMMIT`, so no observer can see the
+    committed terminal receipt while the socket still exists. If already settled by another handler, returns `(False, existing_receipt)`.
     """
     now = get_utc_now()
     cutoff = utc_days_ago(RECEIPT_RETENTION_DAYS)

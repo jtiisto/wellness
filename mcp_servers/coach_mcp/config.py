@@ -16,6 +16,7 @@ class MCPConfig:
     transport: str = "stdio"
     host: str = "127.0.0.1"
     port: int = 8002
+    read_only: bool = False
 
     @classmethod
     def from_db_path(
@@ -23,12 +24,14 @@ class MCPConfig:
         db_path: Path,
         max_rows: int = 1000,
         enable_query_logging: bool = False,
+        read_only: bool = False,
     ) -> "MCPConfig":
         """Create configuration from database path."""
         return cls(
             db_path=db_path,
             max_rows=max_rows,
             enable_query_logging=enable_query_logging,
+            read_only=read_only,
         )
 
     def validate(self) -> None:

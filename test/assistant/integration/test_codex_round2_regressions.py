@@ -34,13 +34,9 @@ from modules.assistant_cli import (
 from modules.assistant_config import AssistantConfigError, load_assistant_config
 from modules.assistant_gate import (
     CLEAN_PYTHONPATH_ENV,
-    check_coach_ro_guard,
     get_boot_id,
-    guard_path_for_coach_db,
     read_proc_stat,
-    unlink_coach_ro_guard_if_owned,
     verify_gate_drained_receipt,
-    write_coach_ro_guard,
 )
 from modules.coach import create_router as create_coach_router
 from server import ClientClockMiddleware
@@ -157,7 +153,7 @@ class TestM1CodexRound2Regressions:
         """M1-02 (R2):
         1. Unread stdin pipe with a 15 KB prompt never blocks `/stop` past 3.5s (`O_NONBLOCK` raw FD).
         2. If `assistant_gate` is externally `SIGKILL`ed before emitting `<attempt_id>.drained`,
-           same-boot live & startup recovery refuse to clear `.assistant_ro_guard` (fail-closed)."""
+           same-boot live & startup recovery refuse to settle the turn (fail-closed)."""
         started_marker = tmp_path / "cli_started.pid"
         claude_bin = _make_fake_cli(
             tmp_path / "fake_claude_unread_stdin.py",
@@ -227,8 +223,6 @@ class TestM1CodexRound2Regressions:
                     gate_pgid = coord.active_attempt.pgid
                     gate_birth = coord.active_attempt.birth_id
                     assert gate_pgid is not None and gate_birth is not None
-                    guard_file = guard_path_for_coach_db(coach_db)
-                    assert guard_file.exists()
 
                     # Externally SIGKILL assistant_gate + its group directly so gate cannot write `.drained`!
                     os.killpg(gate_pgid, signal.SIGKILL)
@@ -241,10 +235,7 @@ class TestM1CodexRound2Regressions:
                         birth_id=gate_birth,
                         boot_id=get_boot_id(),
                     )
-                    # MUST fail closed: guard stays on disk, Coach writes stay blocked, slot stays occupied!
-                    assert guard_file.exists()
-                    with pytest.raises(PermissionError):
-                        check_coach_ro_guard(coach_db)
+                    # MUST fail closed: slot stays occupied!
                     assert coord.active_attempt is not None
 
                     # Simulate server restart on the SAME boot: startup recovery also fails closed!
@@ -255,9 +246,12 @@ class TestM1CodexRound2Regressions:
                         hr_db_path=db_dir / "hr.db",
                     )
                     try:
-                        assert guard_file.exists()
-                        with pytest.raises(PermissionError):
-                            check_coach_ro_guard(coach_db)
+                        with sqlite3.connect(asst_db) as conn:
+                            row = conn.execute(
+                                "SELECT status FROM messages WHERE attempt_id = ?",
+                                (adm2["attempt_id"],),
+                            ).fetchone()
+                        assert row == ("running",)
                     finally:
                         await router2.state_coordinator.shutdown()
             finally:
@@ -265,15 +259,14 @@ class TestM1CodexRound2Regressions:
 
         _run_async(_run())
 
-    def test_r2_01_and_m1_06_guard_unlink_error_and_prolonged_sqlite_lock_preserve_completed_turn(
+    def test_m1_06_r2_prolonged_sqlite_lock_preserves_completed_turn(
         self, tmp_path: Path, monkeypatch
     ):
-        """R2-01 & M1-06 (R2):
-        - When `unlink_coach_ro_guard_if_owned` fails transiently with `PermissionError` AND
-          `settle_attempt_tx` fails 6 consecutive times with `sqlite3.OperationalError`,
-          the supervised finalizer keeps `active_attempt` occupied, keeps `.assistant_ro_guard`
-          blocking Coach writes until unlinked, and commits the exact `completed` result +
-          `proposal_open` once the transient faults clear (never discarding the completed output)."""
+        """M1-06 (R2):
+        - When `settle_attempt_tx` fails 6 consecutive times with `sqlite3.OperationalError`,
+          the supervised finalizer keeps `active_attempt` occupied and commits the exact
+          `completed` result + `proposal_open` once the transient faults clear (never
+          discarding the completed output)."""
         claude_bin = _make_fake_cli(
             tmp_path / "fake_claude_m106_r2.py",
             "import json, sys\n"
@@ -299,16 +292,8 @@ class TestM1CodexRound2Regressions:
 
         import modules.assistant as asst_mod
 
-        orig_unlink = asst_mod.unlink_coach_ro_guard_if_owned
         orig_settle = asst_mod.settle_attempt_tx
-        unlink_calls = [0]
         settle_calls = [0]
-
-        def _flaky_unlink(*args, **kwargs):
-            unlink_calls[0] += 1
-            if unlink_calls[0] <= 2:
-                raise PermissionError("transient EACCES unlinking .assistant_ro_guard")
-            return orig_unlink(*args, **kwargs)
 
         def _flaky_settle(*args, **kwargs):
             settle_calls[0] += 1
@@ -316,7 +301,6 @@ class TestM1CodexRound2Regressions:
                 raise sqlite3.OperationalError("database is locked beyond 4 tries")
             return orig_settle(*args, **kwargs)
 
-        monkeypatch.setattr(asst_mod, "unlink_coach_ro_guard_if_owned", _flaky_unlink)
         monkeypatch.setattr(asst_mod, "settle_attempt_tx", _flaky_settle)
 
         async def _run() -> None:
@@ -338,64 +322,15 @@ class TestM1CodexRound2Regressions:
 
                     settled = await _wait_terminal(ac, adm["attempt_id"], timeout=15.0)
                     assert settled["status"] == "completed"
-                    assert unlink_calls[0] >= 3
                     assert settle_calls[0] == 7
 
                     detail = (await ac.get(f"/api/assistant/threads/{adm['thread_id']}")).json()
                     assert detail["proposal_open"] is True
                     assert "2030-01-15 to 2030-01-16" in detail["messages"][-1]["response_markdown"]
-                    assert not guard_path_for_coach_db(coach_db).exists()
             finally:
                 await router.state_coordinator.shutdown()
 
         _run_async(_run())
-
-    def test_m1_07_r2_uppercase_current_boot_uuid_and_leading_zero_birth_id_fail_closed(
-        self, tmp_path: Path
-    ):
-        """M1-07 (R2): Uppercase/braced/unhyphenated current-boot UUIDs and leading-zero
-        decimal `birth_id` values in `.assistant_ro_guard` fail closed (`PermissionError`)."""
-        coach_db = tmp_path / "coach.db"
-        create_coach_router(coach_db)
-        gpath = guard_path_for_coach_db(coach_db)
-        cur_boot = get_boot_id()
-        my_pid = os.getpid()
-        my_stat = read_proc_stat(my_pid)
-        assert my_stat is not None
-
-        noncanonical_guards = [
-            # Uppercase current boot_id (previously parsed via uuid.UUID and compared != cur_boot -> false stale!)
-            {
-                "boot_id": cur_boot.upper(),
-                "server_pid": my_pid,
-                "server_birth_id": my_stat.starttime,
-                "child_pgid": my_pid,
-                "child_birth_id": my_stat.starttime,
-                "attempt_id": "att-upper",
-            },
-            # Unhyphenated 32-hex current boot_id
-            {
-                "boot_id": cur_boot.replace("-", ""),
-                "server_pid": my_pid,
-                "server_birth_id": my_stat.starttime,
-                "child_pgid": my_pid,
-                "child_birth_id": my_stat.starttime,
-                "attempt_id": "att-nohyphen",
-            },
-            # Leading zero on birth_id
-            {
-                "boot_id": cur_boot,
-                "server_pid": my_pid,
-                "server_birth_id": "0" + my_stat.starttime,
-                "child_pgid": my_pid,
-                "child_birth_id": my_stat.starttime,
-                "attempt_id": "att-leading-zero",
-            },
-        ]
-        for payload in noncanonical_guards:
-            gpath.write_text(json.dumps(payload), encoding="utf-8")
-            with pytest.raises(PermissionError):
-                check_coach_ro_guard(coach_db)
 
     def test_m1_09_r2_resumed_apply_followon_proposal_freezes_date_context_and_m1_10_timeout_joins_line_task(
         self, tmp_path: Path, monkeypatch
@@ -767,91 +702,18 @@ class TestM1CodexRound2Regressions:
         with pytest.raises(AssistantConfigError, match="32768 UTF-8 bytes"):
             load_assistant_config(bad_cfg)
 
-    def test_r3_01_02_03_post_commit_drained_retention_dead_server_guard_and_trailing_newline(
-        self, tmp_path: Path, monkeypatch
-    ):
-        """R3-01, R3-02, R3-03:
-        - R3-01: If SQLite fails after `pre_commit_cleanup` during same-boot orphan settlement,
-          `<attempt_id>.drained` remains intact so a second recovery call settles cleanly!
-        - R3-02: When `gate_sock_path` is recorded in `.assistant_ro_guard`, even if BOTH the
-          original `server_pid` AND `child_pgid` are dead on the current boot, `check_coach_ro_guard`
-          still fails closed (`PermissionError`) when `<attempt_id>.drained` is missing!
-        - R3-03: Trailing `\\n` on current `boot_id` or `birth_id` fails closed (`fullmatch`)."""
-        coach_db = tmp_path / "coach.db"
-        create_coach_router(coach_db)
-        gpath = guard_path_for_coach_db(coach_db)
+    def test_r3_01_post_commit_drained_retention(self, tmp_path: Path, monkeypatch):
+        """R3-01: If SQLite fails after `pre_commit_cleanup` during same-boot orphan settlement,
+        `<attempt_id>.drained` remains intact so a second recovery call settles cleanly!"""
         cur_boot = get_boot_id()
 
         # Spawn a tiny process that exits immediately so we have a genuinely DEAD pid + birth_id on this boot!
-        p_srv = subprocess.Popen([sys.executable, "-c", "pass"])
-        srv_stat = read_proc_stat(p_srv.pid)
-        dead_srv_birth = srv_stat.starttime if srv_stat is not None else "1"
-        p_srv.wait()
-
         p_child = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
         ch_stat = read_proc_stat(p_child.pid)
         dead_child_birth = ch_stat.starttime if ch_stat is not None else "1"
         p_child.wait()
 
-        # R3-03: Trailing newline on current boot_id or birth_id MUST fail closed!
-        for nl_payload in (
-            {
-                "boot_id": cur_boot + "\n",
-                "server_pid": os.getpid(),
-                "server_birth_id": "12345",
-                "child_pgid": os.getpid(),
-                "child_birth_id": "12345",
-                "attempt_id": "att-nl-boot",
-            },
-            {
-                "boot_id": cur_boot,
-                "server_pid": os.getpid(),
-                "server_birth_id": "12345\n",
-                "child_pgid": os.getpid(),
-                "child_birth_id": "12345",
-                "attempt_id": "att-nl-birth",
-            },
-        ):
-            gpath.write_text(json.dumps(nl_payload), encoding="utf-8")
-            with pytest.raises(PermissionError):
-                check_coach_ro_guard(coach_db)
-
-        # R3-02: Dead server_pid + dead child_pgid on SAME boot, WITH gate_sock_path & NO `.drained` -> fail-closed!
-        sock_dir = tmp_path / "assistant_gates"
-        sock_dir.mkdir(mode=0o700)
-        sock_p = sock_dir / "att-r302.sock"
-        write_coach_ro_guard(
-            coach_db,
-            boot_id=cur_boot,
-            server_pid=p_srv.pid,
-            server_birth_id=dead_srv_birth,
-            child_pgid=p_child.pid,
-            child_birth_id=dead_child_birth,
-            attempt_id="att-r302",
-            gate_sock_path=sock_p,
-        )
-        with pytest.raises(PermissionError):
-            check_coach_ro_guard(coach_db)
-        assert (
-            unlink_coach_ro_guard_if_owned(coach_db, "other", allow_if_owner_gone=True)
-            is False
-        )
-
-        # Once valid `.drained` receipt exists, guard recognizes confirmed drain!
         from modules.assistant_gate import _open_socket_dir_addr, _write_drained_receipt_fd
-
-        addr = _open_socket_dir_addr(sock_p, create_dir=False)
-        try:
-            _write_drained_receipt_fd(
-                addr.dir_fd,
-                addr.sock_name,
-                pgid=p_child.pid,
-                birth_id=dead_child_birth,
-                boot_id=cur_boot,
-            )
-        finally:
-            addr.close()
-        check_coach_ro_guard(coach_db)  # Now permitted!
 
         # R3-01: Inject failure AFTER pre_commit_cleanup in settle_orphan_in_db -> `.drained` survives for retry!
         db_dir = tmp_path / "r301_dbs"

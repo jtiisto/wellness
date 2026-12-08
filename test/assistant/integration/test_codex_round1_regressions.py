@@ -35,10 +35,7 @@ from modules.assistant_config import AssistantConfigError, load_assistant_config
 from modules.assistant_gate import (
     ProcStat,
     _open_socket_dir_addr,
-    check_coach_ro_guard,
-    guard_path_for_coach_db,
     read_proc_stat,
-    write_coach_ro_guard,
 )
 from modules.coach import create_router as create_coach_router
 from modules.db import get_db
@@ -243,11 +240,11 @@ class TestM1CodexRound1Regressions:
 
         _run_async(_run())
 
-    def test_m1_03_cancelled_get_active_shields_orphan_settlement_and_cleans_guard_before_commit(
+    def test_m1_03_cancelled_get_active_shields_orphan_settlement_until_commit(
         self, tmp_path: Path
     ):
         """M1-03: Cancelling `GET /active` mid-orphan-settlement keeps `coordinator.lock`
-        held until `.assistant_ro_guard` is unlinked inside `BEGIN IMMEDIATE` and committed."""
+        held until the settlement commits."""
         db_dir = tmp_path / "dbs"
         db_dir.mkdir()
         asst_db = db_dir / "assistant.db"
@@ -264,7 +261,7 @@ class TestM1CodexRound1Regressions:
         app.include_router(router, prefix="/api/assistant")
         coord = router.state_coordinator
 
-        # Seed a crashed prior-boot running row + stale guard file owned by `att-orphan-m103`.
+        # Seed a crashed prior-boot running row owned by `att-orphan-m103`.
         prior_boot = "00000000-0000-4000-8000-000000000002"
         with get_db(asst_db) as conn:
             cur = conn.cursor()
@@ -292,17 +289,6 @@ class TestM1CodexRound1Regressions:
                 (tid, prior_boot),
             )
             conn.commit()
-
-        guard_file = write_coach_ro_guard(
-            coach_db,
-            boot_id=prior_boot,
-            server_pid=999990,
-            server_birth_id="12345",
-            child_pgid=999991,
-            child_birth_id="12345",
-            attempt_id="att-orphan-m103",
-        )
-        assert guard_file.exists()
 
         entered = threading.Event()
         release = threading.Event()
@@ -336,7 +322,6 @@ class TestM1CodexRound1Regressions:
                     while coord.lock.locked() and time.monotonic() < deadline:
                         await asyncio.sleep(0.01)
                     assert not coord.lock.locked()
-                    assert not guard_file.exists()
 
                     rec = await ac.get("/api/assistant/attempts/att-orphan-m103")
                     assert rec.status_code == 200
@@ -456,6 +441,7 @@ class TestM1CodexRound1Regressions:
             coach_db_path=coach_db,
             journal_db_path=journal_db,
             hr_db_path=hr_db,
+            coach_read_only=False,
         )
         coach_spec = vetted["coach-localdb"]
         assert coach_spec["command"] == os.path.abspath(sys.executable)
@@ -550,43 +536,6 @@ class TestM1CodexRound1Regressions:
                 await router.state_coordinator.shutdown()
 
         _run_async(_run())
-
-    def test_m1_07_malformed_boot_id_and_birth_id_fail_closed(self, tmp_path: Path):
-        """M1-07: Non-UUID `boot_id` or non-decimal `birth_id` in `.assistant_ro_guard` fails closed."""
-        coach_db = tmp_path / "coach.db"
-        create_coach_router(coach_db)
-        gpath = guard_path_for_coach_db(coach_db)
-
-        bad_payloads = [
-            {
-                "boot_id": "not-a-valid-uuid",
-                "server_pid": 99999,
-                "server_birth_id": "12345",
-                "child_pgid": 99998,
-                "child_birth_id": "12345",
-                "attempt_id": "att-1",
-            },
-            {
-                "boot_id": "00000000-0000-4000-8000-000000000001",
-                "server_pid": 99999,
-                "server_birth_id": "123abc",
-                "child_pgid": 99998,
-                "child_birth_id": "12345",
-                "attempt_id": "att-1",
-            },
-            {
-                "boot_id": "00000000-0000-4000-8000-000000000001",
-                "server_pid": (1 << 31) + 5,
-                "server_birth_id": "12345",
-                "child_pgid": 99998,
-                "child_birth_id": "12345",
-                "attempt_id": "att-1",
-            },
-        ]
-        for bad in bad_payloads:
-            gpath.write_text(json.dumps(bad), encoding="utf-8")
-            with pytest.raises(PermissionError):
-                check_coach_ro_guard(coach_db)
 
     def test_m1_08_scandir_and_second_root_failure_leak_zero_fds(self, tmp_path: Path):
         """M1-08: Repeated `agy` mirror + sync-back cycles and second-root open errors leak 0 FDs."""
@@ -784,21 +733,10 @@ class TestM1CodexRound1Regressions:
         self, tmp_path: Path
     ):
         """M1-11 & M1-12:
-        - FIFOs at `.assistant_ro_guard`, `agy` oauth token, or sync-back destination fail
-          immediately with `O_NONBLOCK` without blocking.
+        - A FIFO at the sync-back destination fails immediately with `O_NONBLOCK`
+          without blocking.
         - A symlink at `assistant_gates` raises `ELOOP` without `chmod`ing the symlink target."""
-        # 1. FIFO at .assistant_ro_guard
-        coach_db = tmp_path / "coach.db"
-        create_coach_router(coach_db)
-        gpath = guard_path_for_coach_db(coach_db)
-        os.mkfifo(gpath)
-        t0 = time.monotonic()
-        with pytest.raises(PermissionError):
-            check_coach_ro_guard(coach_db)
-        assert time.monotonic() - t0 < 0.3
-        gpath.unlink()
-
-        # 2. FIFO at agy_workspace sync-back file
+        # 1. FIFO at agy_workspace sync-back file
         ws = tmp_path / "ws"
         llm = tmp_path / "llm"
         (ws / ".git").mkdir(parents=True)
@@ -811,7 +749,7 @@ class TestM1CodexRound1Regressions:
             sync_agy_workspace_markdown_to_llm_dir(ws, llm, {"plans/p.md": "deadbeef"})
         assert time.monotonic() - t1 < 0.3
 
-        # 3. Symlink at assistant_gates directory preserves target permissions (0755)
+        # 2. Symlink at assistant_gates directory preserves target permissions (0755)
         victim_dir = tmp_path / "victim_dir"
         victim_dir.mkdir()
         victim_dir.chmod(0o755)

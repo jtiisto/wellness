@@ -1,4 +1,4 @@
-"""Pre-exec subreaper gate, process-group lifecycle, and Coach read-only guard.
+"""Pre-exec subreaper gate and process-group lifecycle.
 
 Responsibilities:
 1. Subreaper gate (`python -m src.modules.assistant_gate ...`):
@@ -14,9 +14,7 @@ Responsibilities:
      using `os.pidfd_open` + post-open `/proc/<pid>/stat` revalidation +
      `signal.pidfd_send_signal` across `pid != pgid` members before replying
      `"GONE\\n"`, unlinking `<attempt_id>.sock`, and exiting last.
-2. Read-only `GroupState` (`VERIFIED_GONE` vs `LIVE_OR_AMBIGUOUS`) and
-   `<resolved_coach_db_path>.assistant_ro_guard` helpers shared with
-   `coach_mcp.database`.
+2. Read-only `GroupState` (`VERIFIED_GONE` vs `LIVE_OR_AMBIGUOUS`) evaluation.
 """
 from __future__ import annotations
 
@@ -26,7 +24,6 @@ import errno
 import fcntl
 import json
 import os
-import re
 import selectors
 import signal
 import socket
@@ -34,7 +31,6 @@ import stat
 import struct
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 from dataclasses import dataclass
@@ -44,11 +40,6 @@ PR_SET_CHILD_SUBREAPER = 36
 CLEAN_PYTHONPATH_ENV = "WELLNESS_GATE_CLEAN_PYTHONPATH"
 UNSET_PYTHONPATH_SENTINEL = "__WELLNESS_UNSET__"
 SIGTERM_ESCALATE_SEC = 1.0
-MAX_LINUX_PID = (1 << 31) - 1
-_CANONICAL_UUID_RE = re.compile(
-    r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
-)
-_CANONICAL_BIRTH_ID_RE = re.compile(r"^[1-9][0-9]{0,19}$")
 
 
 class GroupState(enum.Enum):
@@ -144,225 +135,6 @@ def evaluate_group_state(
             return GroupState.VERIFIED_GONE
 
     return GroupState.LIVE_OR_AMBIGUOUS
-
-
-# ==================== Coach DB Read-Only Guard ====================
-
-
-def guard_path_for_coach_db(db_path: Path | str) -> Path:
-    """Canonical `<resolved_coach_db_path>.assistant_ro_guard` path."""
-    resolved = Path(db_path).resolve()
-    return resolved.with_name(resolved.name + ".assistant_ro_guard")
-
-
-def write_coach_ro_guard(
-    coach_db_path: Path | str,
-    *,
-    boot_id: str,
-    server_pid: int,
-    server_birth_id: str,
-    child_pgid: int,
-    child_birth_id: str,
-    attempt_id: str,
-    gate_sock_path: Path | str | None = None,
-) -> Path:
-    """Atomically write (`os.replace` + `fsync`) `.assistant_ro_guard`."""
-    guard_path = guard_path_for_coach_db(coach_db_path)
-    guard_path.parent.mkdir(parents=True, exist_ok=True)
-    guard_dict: dict[str, object] = {
-        "boot_id": str(boot_id),
-        "server_pid": int(server_pid),
-        "server_birth_id": str(server_birth_id),
-        "child_pgid": int(child_pgid),
-        "child_birth_id": str(child_birth_id),
-        "attempt_id": str(attempt_id),
-    }
-    if gate_sock_path is not None:
-        guard_dict["gate_sock_path"] = str(gate_sock_path)
-    payload = json.dumps(guard_dict, separators=(",", ":")).encode("utf-8")
-
-    fd, tmp_name = tempfile.mkstemp(
-        prefix=".assistant_ro_guard.",
-        suffix=".tmp",
-        dir=str(guard_path.parent),
-    )
-    try:
-        os.fchmod(fd, 0o600)
-        view = memoryview(payload)
-        written = 0
-        while written < len(view):
-            written += os.write(fd, view[written:])
-        os.fsync(fd)
-    except BaseException:
-        os.close(fd)
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-    os.close(fd)
-    os.replace(tmp_name, guard_path)
-    try:
-        dir_fd = os.open(str(guard_path.parent), os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except OSError:
-        pass
-    return guard_path
-
-
-def _read_guard_dict(guard_path: Path) -> dict:
-    """Read and validate `.assistant_ro_guard` with `O_NOFOLLOW | O_NONBLOCK`.
-
-    Raises `(OSError, ValueError)` on symlink, FIFO/device, unreadable file, or schema error.
-    """
-    fd = os.open(str(guard_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > 65536:
-            raise ValueError("Guard file is not a small regular file")
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, 8192)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > 65536:
-                raise ValueError("Guard file exceeded maximum size while reading")
-            chunks.append(chunk)
-        raw = b"".join(chunks)
-    finally:
-        os.close(fd)
-
-    data = json.loads(raw.decode("utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError("Guard JSON must be an object")
-
-    boot_id = data.get("boot_id")
-    if not isinstance(boot_id, str) or not _CANONICAL_UUID_RE.fullmatch(boot_id):
-        raise ValueError("Invalid guard boot_id: must be canonical lowercase UUID")
-
-    attempt_id = data.get("attempt_id")
-    if not isinstance(attempt_id, str) or not attempt_id.strip():
-        raise ValueError("Invalid guard field: attempt_id")
-
-    for birth_key in ("server_birth_id", "child_birth_id"):
-        val = data.get(birth_key)
-        if not isinstance(val, str) or not _CANONICAL_BIRTH_ID_RE.fullmatch(val):
-            raise ValueError(f"Invalid guard field: {birth_key}")
-
-    for int_key in ("server_pid", "child_pgid"):
-        val = data.get(int_key)
-        if isinstance(val, bool) or not isinstance(val, int) or val <= 0 or val > MAX_LINUX_PID:
-            raise ValueError(f"Invalid guard field: {int_key}")
-
-    if "gate_sock_path" in data:
-        gsp = data["gate_sock_path"]
-        if not isinstance(gsp, str) or not gsp.strip() or "\x00" in gsp:
-            raise ValueError("Invalid guard field: gate_sock_path")
-    return data
-
-
-def _is_guard_owner_live_or_ambiguous(data: dict, current_boot_id: str | None = None) -> bool:
-    """True when the recorded server PID, child process group, or unproven same-boot
-    subreaper descendant drain may still be active."""
-    cur_boot = (current_boot_id if current_boot_id is not None else get_boot_id()).strip().lower()
-    if data["boot_id"] != cur_boot:
-        return False
-
-    try:
-        srv_stat = read_proc_stat(data["server_pid"])
-    except (PermissionError, OSError, ValueError):
-        return True
-    if srv_stat is not None and srv_stat.starttime == data["server_birth_id"]:
-        return True
-
-    child_state = evaluate_group_state(
-        data["child_pgid"],
-        data["child_birth_id"],
-        data["boot_id"],
-        current_boot_id=cur_boot,
-    )
-    if child_state != GroupState.VERIFIED_GONE:
-        return True
-
-    gate_sock = data.get("gate_sock_path")
-    if isinstance(gate_sock, str) and gate_sock:
-        drained = verify_gate_drained_receipt(
-            gate_sock,
-            pgid=data["child_pgid"],
-            birth_id=data["child_birth_id"],
-            boot_id=data["boot_id"],
-        )
-        if not drained:
-            return True
-    return False
-
-
-def check_coach_ro_guard(db_path: Path | str) -> None:
-    """Fail closed (`PermissionError`) if an active or ambiguous `.assistant_ro_guard` exists."""
-    guard_path = guard_path_for_coach_db(db_path)
-    try:
-        os.lstat(guard_path)
-    except FileNotFoundError:
-        return
-    except OSError as exc:
-        raise PermissionError(
-            "Coach database writes are blocked by an unreadable Assistant read-only guard."
-        ) from exc
-
-    try:
-        data = _read_guard_dict(guard_path)
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
-        raise PermissionError(
-            "Coach database writes are blocked by a malformed or unreadable Assistant read-only guard."
-        ) from exc
-
-    if _is_guard_owner_live_or_ambiguous(data):
-        raise PermissionError(
-            f"Coach database is read-only during Assistant proposal turn ({data['attempt_id']})."
-        )
-
-
-def unlink_coach_ro_guard_if_owned(
-    coach_db_path: Path | str,
-    attempt_id: str,
-    *,
-    allow_if_owner_gone: bool = False,
-    unlink_corrupt: bool = False,
-) -> bool:
-    """Unlink `.assistant_ro_guard` iff owned by `attempt_id` (or ownerless when requested).
-
-    Raises `OSError` if inspecting or unlinking an existing owned/unreadable guard fails,
-    so callers never settle a terminal receipt or release the slot while a guard removal
-    error leaves `.assistant_ro_guard` behind on disk.
-    """
-    guard_path = guard_path_for_coach_db(coach_db_path)
-    try:
-        os.lstat(guard_path)
-    except FileNotFoundError:
-        return False
-
-    should_unlink = False
-    try:
-        data = _read_guard_dict(guard_path)
-        if data.get("attempt_id") == attempt_id:
-            should_unlink = True
-        elif allow_if_owner_gone and not _is_guard_owner_live_or_ambiguous(data):
-            should_unlink = True
-    except FileNotFoundError:
-        return False
-    except (UnicodeDecodeError, ValueError):
-        if allow_if_owner_gone or unlink_corrupt:
-            should_unlink = True
-
-    if should_unlink:
-        guard_path.unlink(missing_ok=True)
-        return True
-    return False
 
 
 # ==================== UNIX Control Socket & Orphan Shutdown ====================

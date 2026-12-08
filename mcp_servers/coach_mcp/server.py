@@ -96,11 +96,21 @@ def get_utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+READ_ONLY_ENV_VAR = "COACH_MCP_READ_ONLY"
+
+
+def config_from_env() -> MCPConfig:
+    """Build the config from `COACH_DB_PATH` and `COACH_MCP_READ_ONLY` (only "1" enables it)."""
+    db_path = Path(os.environ.get("COACH_DB_PATH", str(_DEFAULT_DB_PATH)))
+    return MCPConfig.from_db_path(
+        db_path, read_only=os.environ.get(READ_ONLY_ENV_VAR) == "1"
+    )
+
+
 def create_mcp_server(config: Optional[MCPConfig] = None) -> FastMCP:
     """Create and configure the Coach MCP server."""
     if config is None:
-        db_path = Path(os.environ.get("COACH_DB_PATH", str(_DEFAULT_DB_PATH)))
-        config = MCPConfig.from_db_path(db_path)
+        config = config_from_env()
 
     config.validate()
     db_manager = DatabaseManager(config)

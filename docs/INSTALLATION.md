@@ -190,7 +190,7 @@ The Assistant module powers multi-turn conversational coaching and two-phase wor
 | `ASSISTANT_CONFIG_PATH` | `$XDG_CONFIG_HOME/wellness/assistant.json` (`~/.config/wellness/assistant.json`) | Optional JSON config setting `default_provider` (`agy` / `claude` / `codex`), `turn_timeout_sec` (`1..3600`, default `360`), `providers.<id>` (`label`, `default_model`, `models`), `starters` (custom/override starter prompts merged with built-ins), and `external_mcp_servers`. |
 | `ASSISTANT_AGY_BIN`, `ASSISTANT_CLAUDE_BIN`, `ASSISTANT_CODEX_BIN` | `PATH`, then `~/.local/bin/<provider>` | Optional explicit CLI binary path override per provider (when set in the environment, only that path is checked). |
 
-`GET /api/assistant/config` resolves each provider binary via `ASSISTANT_<PROVIDER>_BIN` > `PATH` > `~/.local/bin/<provider>`, so any subset of installed CLIs works out of the box. Standard read-only turns atomically publish an identity-stamped `<COACH_DB_PATH>.assistant_ro_guard` file (`boot_id`, `server_pid`, `server_birth_id`, `child_pgid`, `child_birth_id`); `coach_mcp` checks this guard fail-closed before opening `coach.db` for writes, while explicit `Apply` turns (`action: "apply"`, or retrying/recovering a failed `Apply` turn) omit the read-only guard so approved plan edits can proceed.
+`GET /api/assistant/config` resolves each provider binary via `ASSISTANT_<PROVIDER>_BIN` > `PATH` > `~/.local/bin/<provider>`, so any subset of installed CLIs works out of the box. Standard turns start their own `coach_mcp` process with `COACH_MCP_READ_ONLY=1`, which makes that process refuse every write to `coach.db`; explicit `Apply` turns (`action: "apply"`, or retrying/recovering a failed `Apply` turn) omit the variable so approved plan edits can proceed. The Assistant sets it itself; nothing needs configuring.
 
 ---
 
@@ -364,6 +364,7 @@ The MCP servers accept environment variables to override database paths:
 |----------|---------|-------------|
 | `JOURNAL_DB_PATH` | `mcp_servers/../data/journal.db` | Path to journal SQLite database |
 | `COACH_DB_PATH` | `mcp_servers/../data/coach.db` | Path to coach SQLite database |
+| `COACH_MCP_READ_ONLY` | unset | `1` makes the Coach MCP server refuse every write tool (set by the Assistant on ordinary turns) |
 | `HR_DB_PATH` | `mcp_servers/../data/hr.db` | Path to HR SQLite database (shared with the server and the analysis CLI) |
 
 ### Trends module (server)

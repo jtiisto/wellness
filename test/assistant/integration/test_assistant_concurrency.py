@@ -6,13 +6,13 @@ points to deterministically verify:
 1. Shielded `admit_task` across mid-SQLite HTTP disconnect (`asyncio.shield`).
 2. Preflight worker join (`asyncio.shield(inflight_preflight_future)`) on BOTH
    `turn_timeout_sec` expiry and `/stop` cancellation while paused *after*
-   `abort_preflight` check (right before `.assistant_ro_guard` write), plus zero
-   `os.killpg` calls when `released == False` and zero stale-guard races on an
-   immediately following `Apply` turn.
+   `abort_preflight` check (inside `materialize_provider_preflight`), plus zero
+   `os.killpg` calls when `released == False` and a clean immediately following
+   `Apply` turn.
 3. Zero `os.killpg` calls when `released == False` across `AgyPreflightError`
    and pre-release `coordinator.shutdown()`.
-4. Silent-streaming `turn_timeout_sec` expiry (`VERIFIED_GONE`, `.assistant_ro_guard`
-   unlinked, `"Assistant turn timed out after 1s"`).
+4. Silent-streaming `turn_timeout_sec` expiry (`VERIFIED_GONE`,
+   `"Assistant turn timed out after 1s"`).
 5. Strict `3.5s` `/stop` deadline while `_wait_proc_sync` is stalled off-loop
    (`409 stop_in_progress`, non-blocked event loop, zero post-deadline DB reads,
    and clean background settlement once released).
@@ -47,9 +47,7 @@ from modules.assistant_gate import (
     GroupState,
     evaluate_group_state,
     get_boot_id,
-    guard_path_for_coach_db,
     request_orphan_gate_shutdown,
-    write_coach_ro_guard,
 )
 from modules.db import DbAccessor, get_utc_now, immediate_transaction
 
@@ -362,7 +360,7 @@ class TestShieldedAdmitTask:
 
 
 class TestPreflightWorkerJoinAndZeroKillpg:
-    def test_preflight_worker_paused_after_abort_check_is_joined_on_turn_timeout_before_guard_unlink_or_slot_release(
+    def test_preflight_worker_paused_after_abort_check_is_joined_on_turn_timeout_before_slot_release(
         self,
         test_app,
         tmp_path: Path,
@@ -384,14 +382,13 @@ class TestPreflightWorkerJoinAndZeroKillpg:
             # 2. Immediate Apply turn launched right after timed-out preflight turn releases slot
             {
                 "coach_move": {"from_date": "2030-01-20", "to_date": "2030-01-22"},
-                "response": "Applied move 2030-01-20 -> 2030-01-22 cleanly with zero stale guard!",
+                "response": "Applied move 2030-01-20 -> 2030-01-22 cleanly!",
             },
         )
 
-        orig_write_guard = assistant_mod.write_coach_ro_guard
+        orig_materialize = assistant_mod.materialize_provider_preflight
         orig_killpg = os.killpg
-        release_guard_write = threading.Event()
-        guard_path = guard_path_for_coach_db(tmp_coach_db)
+        release_preflight = threading.Event()
 
         async def _scenario():
             loop = asyncio.get_running_loop()
@@ -434,18 +431,20 @@ class TestPreflightWorkerJoinAndZeroKillpg:
 
                     pause_armed = {"on": True}
 
-                    def _paused_write_guard(*args, **kwargs):
+                    def _paused_materialize(*args, **kwargs):
                         if pause_armed["on"]:
                             pause_armed["on"] = False
-                            # At this point _run_preflight_sync has ALREADY evaluated
-                            # `if state.action == "message" and not abort_preflight.is_set():`!
+                            # At this point _run_preflight_sync has ALREADY recorded the runner
+                            # and evaluated `if abort_preflight.is_set():`!
                             loop.call_soon_threadsafe(paused_post_abort_check.set)
-                            assert release_guard_write.wait(timeout=10.0)
-                        return orig_write_guard(*args, **kwargs)
+                            assert release_preflight.wait(timeout=10.0)
+                        return orig_materialize(*args, **kwargs)
 
-                    monkeypatch.setattr(assistant_mod, "write_coach_ro_guard", _paused_write_guard)
+                    monkeypatch.setattr(
+                        assistant_mod, "materialize_provider_preflight", _paused_materialize
+                    )
 
-                    # Launch Turn 1 (action == "message") which pauses right before writing .assistant_ro_guard
+                    # Launch Turn 1 (action == "message") which pauses inside the preflight worker
                     r_to = await ac.post(
                         "/api/assistant/threads",
                         json={"provider": "agy", "message": "Pause in preflight 2030-01-20"},
@@ -469,12 +468,11 @@ class TestPreflightWorkerJoinAndZeroKillpg:
                     assert busy_try.status_code == 409
                     assert busy_try.json()["error_code"] == "busy"
 
-                    # Now release the paused worker so it writes .assistant_ro_guard and returns;
-                    # finally: joins it, reaps unreleased gate, unlinks .assistant_ro_guard, and releases slot!
-                    release_guard_write.set()
+                    # Now release the paused worker so it returns;
+                    # finally: joins it, reaps unreleased gate, and releases slot!
+                    release_preflight.set()
                     settled_to = await _wait_until_attempt_terminal(ac, to_aid)
                     assert settled_to["status"] == "failed"
-                    assert not guard_path.exists(), "Stale .assistant_ro_guard leaked after preflight join!"
 
                     # Zero os.killpg calls occurred because released == False!
                     assert killpg_calls == []
@@ -482,7 +480,7 @@ class TestPreflightWorkerJoinAndZeroKillpg:
                     to_detail = (await ac.get(f"/api/assistant/threads/{to_tid}")).json()
                     assert to_detail["messages"][1]["error_message"] == "Assistant turn timed out after 1s"
 
-                    # Restore normal timeout and immediately launch Apply turn — must never hit stale guard!
+                    # Restore normal timeout and immediately launch Apply turn.
                     cfg_path.write_text(
                         json.dumps({"default_provider": "agy", "turn_timeout_sec": 60}),
                         encoding="utf-8",
@@ -497,13 +495,13 @@ class TestPreflightWorkerJoinAndZeroKillpg:
                     settled_apply = await _wait_until_attempt_terminal(ac, r_apply.json()["attempt_id"])
                     assert settled_apply["status"] == "completed"
             finally:
-                release_guard_write.set()
+                release_preflight.set()
                 await coord.shutdown()
 
         _run_async(_scenario())
         assert _coach_plan_dates(tmp_coach_db) == ["2030-01-22"]
 
-    def test_preflight_worker_paused_after_abort_check_is_joined_on_stop_before_guard_unlink_or_slot_release(
+    def test_preflight_worker_paused_after_abort_check_is_joined_on_stop_before_slot_release(
         self,
         test_app,
         tmp_path: Path,
@@ -527,10 +525,9 @@ class TestPreflightWorkerJoinAndZeroKillpg:
             },
         )
 
-        orig_write_guard = assistant_mod.write_coach_ro_guard
+        orig_materialize = assistant_mod.materialize_provider_preflight
         orig_killpg = os.killpg
-        release_guard_write = threading.Event()
-        guard_path = guard_path_for_coach_db(tmp_coach_db)
+        release_preflight = threading.Event()
 
         async def _scenario():
             loop = asyncio.get_running_loop()
@@ -564,16 +561,18 @@ class TestPreflightWorkerJoinAndZeroKillpg:
 
                     pause_armed = {"on": True}
 
-                    def _paused_write_guard(*args, **kwargs):
+                    def _paused_materialize(*args, **kwargs):
                         if pause_armed["on"]:
                             pause_armed["on"] = False
                             loop.call_soon_threadsafe(paused_post_abort_check.set)
-                            assert release_guard_write.wait(timeout=10.0)
-                        return orig_write_guard(*args, **kwargs)
+                            assert release_preflight.wait(timeout=10.0)
+                        return orig_materialize(*args, **kwargs)
 
-                    monkeypatch.setattr(assistant_mod, "write_coach_ro_guard", _paused_write_guard)
+                    monkeypatch.setattr(
+                        assistant_mod, "materialize_provider_preflight", _paused_materialize
+                    )
 
-                    # Launch Turn 2 (action == "message") and pause right before writing .assistant_ro_guard
+                    # Launch Turn 2 (action == "message") and pause inside the preflight worker
                     r2 = await ac.post(
                         f"/api/assistant/threads/{tid}/messages",
                         json={"action": "message", "message": "Follow-up paused in preflight"},
@@ -596,15 +595,14 @@ class TestPreflightWorkerJoinAndZeroKillpg:
                     assert coord.active_attempt is not None
                     assert coord.active_attempt.attempt_id == msg_aid
 
-                    # Release paused preflight worker -> writes guard, finally: unlinks it & settles cancelled!
-                    release_guard_write.set()
+                    # Release paused preflight worker -> finally: joins it & settles cancelled!
+                    release_preflight.set()
                     stop_resp = await asyncio.wait_for(stop_task, timeout=5.0)
                     assert stop_resp.status_code == 200
                     assert stop_resp.json() == {
                         "status": "cancelled",
                         "attempt_id": msg_aid,
                     }
-                    assert not guard_path.exists(), "Stale .assistant_ro_guard leaked after /stop join!"
                     assert killpg_calls == []
 
                     monkeypatch.setattr(os, "killpg", orig_killpg)
@@ -618,7 +616,7 @@ class TestPreflightWorkerJoinAndZeroKillpg:
                     settled3 = await _wait_until_attempt_terminal(ac, r3.json()["attempt_id"])
                     assert settled3["status"] == "completed"
             finally:
-                release_guard_write.set()
+                release_preflight.set()
                 await coord.shutdown()
 
         _run_async(_scenario())
@@ -654,7 +652,7 @@ class TestZeroKillpgWhenUnreleased:
         oauth_file = src_cli_dir / "antigravity-oauth-token"
         saved_oauth = oauth_file.read_text(encoding="utf-8")
 
-        orig_write_guard = assistant_mod.write_coach_ro_guard
+        orig_materialize = assistant_mod.materialize_provider_preflight
         release_pf = threading.Event()
 
         async def _scenario():
@@ -695,12 +693,14 @@ class TestZeroKillpgWhenUnreleased:
                     oauth_file.unlink()
                     oauth_file.write_text(saved_oauth, encoding="utf-8")
 
-                    def _pause_on_guard(*args, **kwargs):
+                    def _pause_in_preflight(*args, **kwargs):
                         loop.call_soon_threadsafe(paused_pf.set)
                         assert release_pf.wait(timeout=10.0)
-                        return orig_write_guard(*args, **kwargs)
+                        return orig_materialize(*args, **kwargs)
 
-                    monkeypatch.setattr(assistant_mod, "write_coach_ro_guard", _pause_on_guard)
+                    monkeypatch.setattr(
+                        assistant_mod, "materialize_provider_preflight", _pause_in_preflight
+                    )
 
                     r_sd = await ac.post(
                         "/api/assistant/threads",
@@ -718,7 +718,6 @@ class TestZeroKillpgWhenUnreleased:
                     settled_sd = await _wait_until_attempt_terminal(ac, sd_aid)
                     assert settled_sd["status"] == "cancelled"
                     assert not coord.gate_sock_path(sd_aid).exists()
-                    assert not guard_path_for_coach_db(tmp_coach_db).exists()
                     assert coord.active_attempt is None
                     assert killpg_calls == []
             finally:
@@ -732,7 +731,7 @@ class TestZeroKillpgWhenUnreleased:
 
 
 class TestSilentStreamingTurnTimeout:
-    def test_silent_streaming_past_turn_timeout_terminates_group_unlinks_guard_and_settles_failed(
+    def test_silent_streaming_past_turn_timeout_terminates_group_and_settles_failed(
         self,
         test_app,
         tmp_path: Path,
@@ -783,8 +782,6 @@ class TestSilentStreamingTurnTimeout:
         os.chmod(silent_agy, 0o755)
         monkeypatch.setenv("ASSISTANT_AGY_BIN", str(silent_agy))
 
-        guard_path = guard_path_for_coach_db(tmp_coach_db)
-
         async def _scenario():
             coord = _extract_coordinator(test_app)
             assert coord is not None
@@ -805,7 +802,6 @@ class TestSilentStreamingTurnTimeout:
                     while not pids_marker.exists() and time.monotonic() < deadline:
                         await asyncio.sleep(0.02)
                     assert pids_marker.exists()
-                    assert guard_path.exists()
 
                     settled = await _wait_until_attempt_terminal(ac, aid, timeout_sec=10.0)
                     assert settled == {
@@ -822,7 +818,6 @@ class TestSilentStreamingTurnTimeout:
                         detail["messages"][1]["error_message"]
                         == "Assistant turn timed out after 1s"
                     )
-                    assert not guard_path.exists()
                     assert not coord.gate_sock_path(aid).exists()
             finally:
                 await coord.shutdown()
@@ -881,7 +876,6 @@ class TestStrictStopDeadlineOffLoop:
         orig_wait_proc = AttemptCoordinator._wait_proc_sync
         orig_stop_fast_read = assistant_mod.stop_fast_read
         release_proc_wait = threading.Event()
-        guard_path = guard_path_for_coach_db(tmp_coach_db)
 
         async def _scenario():
             loop = asyncio.get_running_loop()
@@ -956,8 +950,7 @@ class TestStrictStopDeadlineOffLoop:
                     assert len(stop_db_read_times) == 2
                     assert all(ts < t0 + 3.4 for ts in stop_db_read_times)
 
-                    # Guard and single-flight slot remain held while proc.wait is still unfinished!
-                    assert guard_path.exists()
+                    # Single-flight slot remains held while proc.wait is still unfinished!
                     assert coord.active_attempt is not None
                     assert coord.active_attempt.attempt_id == aid
 
@@ -970,7 +963,6 @@ class TestStrictStopDeadlineOffLoop:
                     release_proc_wait.set()
                     settled = await _wait_until_attempt_terminal(ac, aid, timeout_sec=5.0)
                     assert settled["status"] == "cancelled"
-                    assert not guard_path.exists()
                     assert coord.active_attempt is None
 
                     # Subsequent /stop returns idempotent 200 from attempt_receipts
@@ -1036,19 +1028,6 @@ class TestOwnerlessOrphanStopAndStartupRecovery:
             birth_id=orphan["birth_id"],
             boot_id=orphan["boot_id"],
         )
-
-        guard_path = guard_path_for_coach_db(coach_db)
-        if action == "message":
-            write_coach_ro_guard(
-                coach_db,
-                boot_id=orphan["boot_id"],
-                server_pid=99999999,  # non-existent crashed server PID; child_pgid keeps guard live!
-                server_birth_id="1",
-                child_pgid=orphan["pgid"],
-                child_birth_id=orphan["birth_id"],
-                attempt_id=aid,
-            )
-            assert guard_path.exists()
 
         # Spy os.killpg in server process to confirm server NEVER sends external numeric SIGTERM/SIGKILL!
         orig_killpg = os.killpg
@@ -1117,7 +1096,6 @@ class TestOwnerlessOrphanStopAndStartupRecovery:
             == GroupState.VERIFIED_GONE
         )
         assert not orphan["sock_path"].exists()
-        assert not guard_path.exists()
 
     def test_startup_recovery_shuts_down_surviving_orphan_gate_and_settles_failed(
         self,
@@ -1145,17 +1123,6 @@ class TestOwnerlessOrphanStopAndStartupRecovery:
             birth_id=orphan["birth_id"],
             boot_id=orphan["boot_id"],
         )
-        guard_path = write_coach_ro_guard(
-            coach_db,
-            boot_id=orphan["boot_id"],
-            server_pid=99999999,
-            server_birth_id="1",
-            child_pgid=orphan["pgid"],
-            child_birth_id=orphan["birth_id"],
-            attempt_id=aid,
-        )
-        assert guard_path.exists()
-
         try:
             # Booting a fresh router on `asst_db` runs `recover_orphans_on_startup_sync()`
             app = FastAPI()
@@ -1174,7 +1141,6 @@ class TestOwnerlessOrphanStopAndStartupRecovery:
                 == GroupState.VERIFIED_GONE
             )
             assert not orphan["sock_path"].exists()
-            assert not guard_path.exists()
 
             async def _verify():
                 try:
