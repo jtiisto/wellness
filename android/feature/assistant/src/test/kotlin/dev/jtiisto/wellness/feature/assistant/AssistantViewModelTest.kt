@@ -4,6 +4,7 @@ import dev.jtiisto.wellness.core.data.WellnessJson
 import dev.jtiisto.wellness.core.data.assistant.AssistantConfigDto
 import dev.jtiisto.wellness.core.data.assistant.AssistantEvents
 import dev.jtiisto.wellness.core.data.assistant.AssistantHistoryReadResult
+import dev.jtiisto.wellness.core.data.assistant.AssistantHttpException
 import dev.jtiisto.wellness.core.data.assistant.AssistantMessageDto
 import dev.jtiisto.wellness.core.data.assistant.AssistantProviderDto
 import dev.jtiisto.wellness.core.data.assistant.AssistantRepository
@@ -150,7 +151,10 @@ class AssistantViewModelTest {
         messages = messages,
     )
 
-    private fun TestScope.createHarness(): Pair<AssistantStore, AssistantViewModel> {
+    private fun TestScope.createHarness(
+        harnessConfig: AssistantConfigDto = config,
+        initialActiveFailures: Int = 0,
+    ): Pair<AssistantStore, AssistantViewModel> {
         val dispatcher = StandardTestDispatcher(testScheduler)
         Dispatchers.setMain(dispatcher)
         val reqCounter = AtomicInteger(1)
@@ -168,10 +172,17 @@ class AssistantViewModelTest {
             WellnessJson.encodeToString(ForkThreadRequestDto.serializer(), firstArg())
         }
 
-        coEvery { repository.config() } returns config
+        coEvery { repository.config() } returns harnessConfig
         coEvery { repository.starters() } returns starters
         coEvery { repository.readUiPrefs() } returns null
-        coEvery { repository.active() } returns null
+        var activeFailuresLeft = initialActiveFailures
+        coEvery { repository.active() } answers {
+            if (activeFailuresLeft > 0) {
+                activeFailuresLeft -= 1
+                throw IOException("transient /active failure")
+            }
+            null
+        }
         coEvery {
             repository.history(
                 any<suspend () -> Set<Long>>(),
@@ -222,29 +233,36 @@ class AssistantViewModelTest {
     }
 
     @Test
-    @DisplayName("NEW_THREAD SyncingPreTurn local Cancel preserves draft and starter; late 201 preserves newer draftRevision")
+    @DisplayName("NEW_THREAD SyncingPreTurn local Cancel preserves the starter draft and the free-form draft; late 201 preserves newer draftRevision")
     fun newThreadLocalCancelAndDraftRevisionPreservation() = runTest {
         val (_, vm) = createHarness()
 
         val barrierGate = CompletableDeferred<String?>()
         coEvery { barrier.run() } coAnswers { barrierGate.await() }
 
-        vm.toggleStarter("move-workout")
-        vm.onNewThreadDraftChanged("Move Thursday strength to Saturday")
-        vm.submitNewThread()
+        vm.onNewThreadDraftChanged("Free-form thought kept aside")
+        vm.openStarterSheet("move-workout")
+        assertEquals("move-workout", vm.ui.value.openStarterId)
+        vm.onStarterDraftChanged("move-workout", "Move Thursday strength to Saturday")
+        vm.submitStarter("move-workout")
         runCurrent()
 
+        assertNull(vm.ui.value.openStarterId, "SEND closes the StarterSheet before the barrier runs")
         assertTrue(vm.state.value.submission is SubmissionPhase.SyncingPreTurn)
         vm.cancelSubmissionLocally()
         runCurrent()
 
         assertNull(vm.state.value.submission)
         assertEquals(AssistantView.NEW_THREAD, vm.state.value.view)
-        assertEquals("move-workout", vm.ui.value.selectedStarterId)
-        assertEquals("Move Thursday strength to Saturday", vm.ui.value.newThreadDraft.text)
+        assertEquals("Move Thursday strength to Saturday", vm.ui.value.draftForStarter("move-workout").text)
+        assertEquals("Free-form thought kept aside", vm.ui.value.newThreadDraft.text)
         coVerify(exactly = 0) { repository.createThreadRaw(any()) }
+        // Reopening the starter restores its kept draft:
+        vm.openStarterSheet("move-workout")
+        assertEquals("move-workout", vm.ui.value.openStarterId)
+        assertEquals("Move Thursday strength to Saturday", vm.ui.value.draftForStarter("move-workout").text)
 
-        // Block at Posting and mutate draft before 201 returns -> newer draftRevision survives!
+        // Block at Posting and mutate the starter draft before 201 returns -> newer draftRevision survives!
         coEvery { barrier.run() } returns null
         val postGate = CompletableDeferred<TurnAdmissionResponseDto>()
         coEvery { repository.createThreadRaw(any()) } coAnswers { postGate.await() }
@@ -253,11 +271,11 @@ class AssistantViewModelTest {
             raw = "{}",
         )
 
-        vm.submitNewThread()
+        vm.submitStarter("move-workout")
         runCurrent()
         assertTrue(vm.state.value.submission is SubmissionPhase.Posting)
 
-        vm.onNewThreadDraftChanged("Edited follow-up thought")
+        vm.onStarterDraftChanged("move-workout", "Edited follow-up thought")
         postGate.complete(
             TurnAdmissionResponseDto(
                 threadId = 42L,
@@ -270,8 +288,66 @@ class AssistantViewModelTest {
         )
         runCurrent()
 
-        assertEquals("Edited follow-up thought", vm.ui.value.newThreadDraft.text)
-        assertEquals("move-workout", vm.ui.value.selectedStarterId)
+        assertEquals("Edited follow-up thought", vm.ui.value.draftForStarter("move-workout").text)
+        assertEquals("Free-form thought kept aside", vm.ui.value.newThreadDraft.text)
+    }
+
+    @Test
+    @DisplayName("Free-form NEW_THREAD send: local Cancel keeps the draft, late 201 preserves newer draftRevision, body never carries starter_id")
+    fun freeFormLocalCancelAndDraftRevisionPreservation() = runTest {
+        val (_, vm) = createHarness()
+        val bodies = mutableListOf<CreateThreadRequestDto>()
+
+        val barrierGate = CompletableDeferred<String?>()
+        coEvery { barrier.run() } coAnswers { barrierGate.await() }
+
+        vm.onStarterDraftChanged("workout-feedback", "Starter note kept aside")
+        vm.onNewThreadDraftChanged("   ")
+        vm.submitNewThread()
+        runCurrent()
+        assertNull(vm.state.value.submission, "Blank free-form draft never sends")
+
+        vm.onNewThreadDraftChanged("How was this week?")
+        vm.submitNewThread()
+        runCurrent()
+        assertTrue(vm.state.value.submission is SubmissionPhase.SyncingPreTurn)
+        vm.cancelSubmissionLocally()
+        runCurrent()
+        assertNull(vm.state.value.submission)
+        assertEquals("How was this week?", vm.ui.value.newThreadDraft.text)
+        coVerify(exactly = 0) { repository.createThreadRaw(any()) }
+
+        coEvery { barrier.run() } returns null
+        val postGate = CompletableDeferred<TurnAdmissionResponseDto>()
+        coEvery { repository.createThreadRaw(any()) } coAnswers {
+            bodies += WellnessJson.decodeFromString(CreateThreadRequestDto.serializer(), firstArg())
+            postGate.await()
+        }
+        coEvery { repository.fetchLiveThread(43L) } returns FetchedAssistantThread(
+            detail = threadDetail(id = 43L),
+            raw = "{}",
+        )
+        vm.submitNewThread()
+        runCurrent()
+        assertTrue(vm.state.value.submission is SubmissionPhase.Posting)
+        vm.onNewThreadDraftChanged("Edited free-form thought")
+        postGate.complete(
+            TurnAdmissionResponseDto(
+                threadId = 43L,
+                messageId = 101L,
+                attemptId = "att-43",
+                attemptNum = 1,
+                startedAt = "2030-01-15T18:36:00Z",
+                status = "pending",
+            ),
+        )
+        runCurrent()
+
+        assertEquals(1, bodies.size)
+        assertNull(bodies.single().starterId, "A free-form send never carries starter_id")
+        assertEquals("How was this week?", bodies.single().message)
+        assertEquals("Edited free-form thought", vm.ui.value.newThreadDraft.text)
+        assertEquals("Starter note kept aside", vm.ui.value.draftForStarter("workout-feedback").text)
     }
 
     @Test
@@ -557,8 +633,8 @@ class AssistantViewModelTest {
         )
         coEvery { repository.fetchLiveThread(55L) } coAnswers { pollGate.await() }
 
-        vm.toggleStarter("workout-feedback")
-        vm.submitNewThread()
+        vm.openStarterSheet("workout-feedback")
+        vm.submitStarter("workout-feedback")
         runCurrent()
         assertEquals(55L, vm.state.value.polledThreadId)
 
@@ -703,12 +779,12 @@ class AssistantViewModelTest {
         vm.openNewThread()
         runCurrent()
         vm.selectProvider("claude")
-        vm.toggleStarter("move-workout")
-        vm.onNewThreadDraftChanged("Unrelated new thread draft")
-        vm.submitNewThread()
+        vm.openStarterSheet("move-workout")
+        vm.onStarterDraftChanged("move-workout", "Unrelated new thread draft")
+        vm.submitStarter("move-workout")
         runCurrent()
-        // Edit New Thread draft again (clears only NewThread replay, preserving A's recovery replay!):
-        vm.onNewThreadDraftChanged("Changed new thread draft")
+        // Edit the submitted starter draft again (clears only NewThread replay, preserving A's recovery replay!):
+        vm.onStarterDraftChanged("move-workout", "Changed new thread draft")
         runCurrent()
 
         // 3. Return to thread A (`9L`), reopen RecoverOnProvider -> restores `claude` / `claude-sonnet`.
@@ -813,8 +889,8 @@ class AssistantViewModelTest {
         coEvery { repository.fetchLiveThread(99L) } coAnswers { poll99Gate.await() }
         vm.openNewThread()
         runCurrent()
-        vm.toggleStarter("workout-feedback")
-        vm.submitNewThread()
+        vm.openStarterSheet("workout-feedback")
+        vm.submitStarter("workout-feedback")
         runCurrent()
         assertEquals(99L, vm.state.value.polledThreadId)
 
@@ -983,8 +1059,8 @@ class AssistantViewModelTest {
         }
         vm.openNewThread()
         runCurrent()
-        vm.toggleStarter("workout-feedback")
-        vm.submitNewThread()
+        vm.openStarterSheet("workout-feedback")
+        vm.submitStarter("workout-feedback")
         runCurrent()
         assertEquals(AssistantStore.ACTION_MESSAGE, vm.state.value.activeStub?.action)
 
@@ -1491,5 +1567,468 @@ class AssistantViewModelTest {
         vm.confirmDeleteThread(50L)
         runCurrent()
         coVerify(exactly = 1) { repository.deleteThread(50L) }
+    }
+
+    // ---- StarterSheet (`specs/assistant.md` v21, §4.2) -----------------------
+
+    private fun admission(threadId: Long, attemptId: String) = TurnAdmissionResponseDto(
+        threadId = threadId,
+        messageId = threadId * 10L,
+        attemptId = attemptId,
+        attemptNum = 1,
+        startedAt = "2030-01-16T09:00:00Z",
+        status = "pending",
+    )
+
+    private fun captureCreateBodies(
+        bodies: MutableList<CreateThreadRequestDto>,
+        rawBodies: MutableList<String> = mutableListOf(),
+        respond: suspend (Int) -> TurnAdmissionResponseDto,
+    ) {
+        coEvery { repository.createThreadRaw(any()) } coAnswers {
+            val raw = firstArg<String>()
+            rawBodies += raw
+            bodies += WellnessJson.decodeFromString(CreateThreadRequestDto.serializer(), raw)
+            respond(bodies.size)
+        }
+    }
+
+    @Test
+    @DisplayName("StarterSheet open is refused while a turn runs, while submitting, off NEW_THREAD, and for an unknown starter")
+    fun starterSheetOpenRefusedWhileLaunchControlsDisabled() = runTest {
+        val (_, vm) = createHarness()
+
+        vm.openStarterSheet("missing-id")
+        assertNull(vm.ui.value.openStarterId)
+
+        // A healthy running turn blocks the sheet:
+        val pollGate = CompletableDeferred<FetchedAssistantThread>()
+        coEvery { repository.createThreadRaw(any()) } returns admission(60L, "att-60")
+        coEvery { repository.fetchLiveThread(60L) } coAnswers { pollGate.await() }
+        vm.onNewThreadDraftChanged("Start a turn")
+        vm.submitNewThread()
+        runCurrent()
+        assertEquals(60L, vm.state.value.polledThreadId)
+        vm.openNewThread()
+        runCurrent()
+        vm.openStarterSheet("workout-feedback")
+        assertNull(vm.ui.value.openStarterId, "Open is refused while a turn runs")
+        vm.submitStarter("workout-feedback")
+        runCurrent()
+        coVerify(exactly = 1) { repository.createThreadRaw(any()) }
+
+        pollGate.complete(FetchedAssistantThread(threadDetail(id = 60L), "{}"))
+        runCurrent()
+        assertNull(vm.state.value.polledThreadId)
+
+        // Submission in flight blocks the sheet:
+        val barrierGate = CompletableDeferred<String?>()
+        coEvery { barrier.run() } coAnswers { barrierGate.await() }
+        vm.openNewThread()
+        runCurrent()
+        vm.onNewThreadDraftChanged("Another turn")
+        vm.submitNewThread()
+        runCurrent()
+        assertTrue(vm.state.value.submission is SubmissionPhase.SyncingPreTurn)
+        vm.openStarterSheet("workout-feedback")
+        assertNull(vm.ui.value.openStarterId, "Open is refused while submitting")
+        vm.cancelSubmissionLocally()
+        runCurrent()
+
+        // Off NEW_THREAD the sheet never opens:
+        vm.openHistory()
+        runCurrent()
+        vm.openStarterSheet("workout-feedback")
+        assertNull(vm.ui.value.openStarterId)
+        vm.openNewThread()
+        runCurrent()
+        vm.openStarterSheet("workout-feedback")
+        assertEquals("workout-feedback", vm.ui.value.openStarterId)
+        vm.dismissStarterSheet("workout-feedback")
+        vm.dismissStarterSheet("workout-feedback")
+        assertNull(vm.ui.value.openStarterId)
+    }
+
+    @Test
+    @DisplayName("StarterSheet open is refused when no provider is available")
+    fun starterSheetOpenRefusedWithNoProvider() = runTest {
+        val (_, vm) = createHarness(
+            harnessConfig = config.copy(providers = config.providers.map { it.copy(available = false) }),
+        )
+        assertTrue(AssistantUiLogic.availableProviders(vm.state.value.config).isEmpty())
+
+        vm.openStarterSheet("workout-feedback")
+        assertNull(vm.ui.value.openStarterId)
+        vm.submitStarter("workout-feedback")
+        runCurrent()
+        coVerify(exactly = 0) { repository.createThreadRaw(any()) }
+    }
+
+    @Test
+    @DisplayName("StarterSheet POST /threads body per starter type: required input, optional with text, optional blank omits message")
+    fun starterSheetPostBodies() = runTest {
+        val (_, vm) = createHarness()
+        val bodies = mutableListOf<CreateThreadRequestDto>()
+        val rawBodies = mutableListOf<String>()
+        captureCreateBodies(bodies, rawBodies) { n -> admission(70L + n, "att-${70 + n}") }
+        coEvery { repository.fetchLiveThread(any()) } answers {
+            FetchedAssistantThread(threadDetail(id = firstArg()), "{}")
+        }
+        vm.selectProvider("claude")
+        vm.selectModel("claude-sonnet")
+        runCurrent()
+
+        // Required input: SEND refused while blank, then sends trimmed text.
+        vm.openStarterSheet("move-workout")
+        vm.onStarterDraftChanged("move-workout", "   ")
+        vm.submitStarter("move-workout")
+        runCurrent()
+        assertTrue(bodies.isEmpty(), "Required-input starter never sends blank")
+        assertEquals("move-workout", vm.ui.value.openStarterId, "A refused SEND leaves the sheet open")
+        vm.onStarterDraftChanged("move-workout", "  Move Thu to Sat  ")
+        vm.submitStarter("move-workout")
+        runCurrent()
+        assertNull(vm.ui.value.openStarterId)
+        assertEquals("move-workout", bodies[0].starterId)
+        assertEquals("Move Thu to Sat", bodies[0].message)
+        assertEquals("claude", bodies[0].provider)
+        assertEquals("claude-sonnet", bodies[0].model)
+
+        // Optional input with text:
+        vm.openNewThread()
+        runCurrent()
+        vm.openStarterSheet("workout-feedback")
+        vm.onStarterDraftChanged("workout-feedback", " Focus on squats ")
+        vm.submitStarter("workout-feedback")
+        runCurrent()
+        assertEquals("workout-feedback", bodies[1].starterId)
+        assertEquals("Focus on squats", bodies[1].message)
+
+        // Optional input blank: message omitted from the wire body.
+        vm.openNewThread()
+        runCurrent()
+        vm.openStarterSheet("workout-feedback")
+        vm.onStarterDraftChanged("workout-feedback", "   ")
+        vm.submitStarter("workout-feedback")
+        runCurrent()
+        assertEquals(3, bodies.size)
+        assertEquals("workout-feedback", bodies[2].starterId)
+        assertNull(bodies[2].message)
+        // The raw string handed to POST /threads, not a re-encoded DTO:
+        assertEquals(3, rawBodies.size)
+        assertTrue(rawBodies[2].contains("\"starter_id\":\"workout-feedback\""), rawBodies[2])
+        assertFalse(rawBodies[2].contains("\"message\""), "Blank optional text is omitted, never null: ${rawBodies[2]}")
+        assertTrue(rawBodies[1].contains("\"message\":\"Focus on squats\""), rawBodies[1])
+    }
+
+    @Test
+    @DisplayName("StarterSheet 201 clears only the submitted starter's draft; free-form and other starters' drafts stay")
+    fun starterSheet201ClearsOnlyThatDraft() = runTest {
+        val (_, vm) = createHarness()
+        coEvery { repository.createThreadRaw(any()) } returns admission(80L, "att-80")
+        coEvery { repository.fetchLiveThread(80L) } returns FetchedAssistantThread(threadDetail(id = 80L), "{}")
+
+        vm.onNewThreadDraftChanged("Free-form draft")
+        vm.onStarterDraftChanged("workout-feedback", "Feedback note")
+        vm.openStarterSheet("move-workout")
+        vm.onStarterDraftChanged("move-workout", "Move Thu to Sat")
+        vm.submitStarter("move-workout")
+        runCurrent()
+
+        coVerify(exactly = 1) { repository.createThreadRaw(any()) }
+        assertEquals("", vm.ui.value.draftForStarter("move-workout").text)
+        assertEquals("Feedback note", vm.ui.value.draftForStarter("workout-feedback").text)
+        assertEquals("Free-form draft", vm.ui.value.newThreadDraft.text)
+    }
+
+    @Test
+    @DisplayName("StarterSheet 422, 409 busy and network errors keep the starter draft; BACK keeps it and reopening restores it")
+    fun starterSheetErrorsAndBackKeepDraft() = runTest {
+        val (_, vm) = createHarness()
+
+        // BACK keeps the text:
+        vm.openStarterSheet("move-workout")
+        vm.onStarterDraftChanged("move-workout", "Move Thu to Sat")
+        vm.dismissStarterSheet("move-workout")
+        assertNull(vm.ui.value.openStarterId)
+        assertEquals("Move Thu to Sat", vm.ui.value.draftForStarter("move-workout").text)
+        vm.openStarterSheet("move-workout")
+        assertEquals("Move Thu to Sat", vm.ui.value.draftForStarter("move-workout").text)
+
+        // 422:
+        coEvery { repository.createThreadRaw(any()) } throws AssistantHttpException(
+            status = 422,
+            errorCode = null,
+            detail = "Invalid starter",
+        )
+        vm.submitStarter("move-workout")
+        runCurrent()
+        coVerify(exactly = 1) { repository.createThreadRaw(any()) }
+        assertNull(vm.state.value.submission)
+        assertEquals("Move Thu to Sat", vm.ui.value.draftForStarter("move-workout").text)
+
+        // Network error:
+        coEvery { repository.createThreadRaw(any()) } throws IOException("offline")
+        vm.openStarterSheet("move-workout")
+        vm.submitStarter("move-workout")
+        runCurrent()
+        coVerify(exactly = 2) { repository.createThreadRaw(any()) }
+        assertNull(vm.state.value.submission)
+        assertEquals("Move Thu to Sat", vm.ui.value.draftForStarter("move-workout").text)
+
+        // 409 busy (adopts the other turn):
+        val busyGate = CompletableDeferred<FetchedAssistantThread>()
+        coEvery { repository.fetchLiveThread(170L) } coAnswers { busyGate.await() }
+        coEvery { repository.createThreadRaw(any()) } throws AssistantHttpException(
+            status = 409,
+            errorCode = AssistantHttpException.ERROR_BUSY,
+            detail = "Another turn is running",
+            activeThreadId = 170L,
+            activeAttemptId = "att-170",
+        )
+        vm.openStarterSheet("move-workout")
+        vm.onStarterDraftChanged("move-workout", "Move Fri to Sun")
+        vm.submitStarter("move-workout")
+        runCurrent()
+        coVerify(exactly = 3) { repository.createThreadRaw(any()) }
+        assertNull(vm.state.value.submission)
+        assertEquals("Move Fri to Sun", vm.ui.value.draftForStarter("move-workout").text)
+    }
+
+    @Test
+    @DisplayName("StarterSheet lost 201: resending the unchanged draft reuses the client request id; a free-form edit does not drop the starter replay")
+    fun starterSheetLost201ResendReusesRequestId() = runTest {
+        val (_, vm) = createHarness()
+        val bodies = mutableListOf<CreateThreadRequestDto>()
+        captureCreateBodies(bodies) { n ->
+            if (n == 1) throw IOException("lost 201") else admission(90L, "att-90")
+        }
+        coEvery { repository.fetchLiveThread(90L) } returns FetchedAssistantThread(threadDetail(id = 90L), "{}")
+
+        vm.openStarterSheet("move-workout")
+        vm.onStarterDraftChanged("move-workout", "Move Thu to Sat")
+        vm.submitStarter("move-workout")
+        runCurrent()
+        assertEquals(1, bodies.size)
+        val retained = vm.state.value.pendingReplays.single()
+        assertEquals(bodies[0].clientRequestId, retained.clientRequestId)
+        assertEquals("Move Thu to Sat", vm.ui.value.draftForStarter("move-workout").text)
+
+        // Editing the free-form draft leaves the starter's retained replay alone:
+        vm.onNewThreadDraftChanged("Unrelated free-form text")
+        runCurrent()
+        assertEquals(retained.clientRequestId, vm.state.value.pendingReplays.single().clientRequestId)
+
+        vm.openStarterSheet("move-workout")
+        vm.submitStarter("move-workout")
+        runCurrent()
+
+        assertEquals(2, bodies.size)
+        assertEquals(bodies[0], bodies[1], "Resend replays the exact body with the same client_request_id")
+        assertEquals("", vm.ui.value.draftForStarter("move-workout").text)
+        assertEquals("Unrelated free-form text", vm.ui.value.newThreadDraft.text)
+        assertTrue(vm.state.value.pendingReplays.isEmpty())
+    }
+
+    @Test
+    @DisplayName("StarterSheet lost 201 retried via retryPendingReplay keeps a draft edited before the replayed 201 lands (revision rule)")
+    fun starterSheetReplayAfterEditKeepsEdit() = runTest {
+        val (_, vm) = createHarness()
+        val bodies = mutableListOf<CreateThreadRequestDto>()
+        val replayGate = CompletableDeferred<TurnAdmissionResponseDto>()
+        captureCreateBodies(bodies) { n ->
+            if (n == 1) throw IOException("lost 201") else replayGate.await()
+        }
+        coEvery { repository.fetchLiveThread(91L) } returns FetchedAssistantThread(threadDetail(id = 91L), "{}")
+
+        vm.openStarterSheet("workout-feedback")
+        vm.onStarterDraftChanged("workout-feedback", "Focus on squats")
+        vm.submitStarter("workout-feedback")
+        runCurrent()
+        val retainedId = vm.state.value.pendingReplays.single().clientRequestId
+
+        vm.retryPendingReplay(retainedId)
+        runCurrent()
+        assertTrue(vm.state.value.submission is SubmissionPhase.Posting)
+        vm.onStarterDraftChanged("workout-feedback", "Focus on deadlifts")
+        replayGate.complete(admission(91L, "att-91"))
+        runCurrent()
+
+        // The replayed 201 was accepted: the store navigated to THREAD(91) and the replay is gone.
+        assertEquals(AssistantView.THREAD, vm.state.value.view)
+        assertEquals(91L, vm.state.value.selectedThreadId)
+        assertTrue(vm.state.value.pendingReplays.isEmpty())
+        assertEquals(2, bodies.size)
+        assertEquals(retainedId, bodies[1].clientRequestId)
+        assertEquals("Focus on squats", bodies[1].message)
+        assertEquals("Focus on deadlifts", vm.ui.value.draftForStarter("workout-feedback").text)
+    }
+
+    @Test
+    @DisplayName("StarterSheet closes itself when its starter leaves starters and keeps that starter's draft")
+    fun starterSheetClosesWhenStarterRemoved() = runTest {
+        // First init leaves a transient failure so a foreground retry reloads starters.
+        val (_, vm) = createHarness(initialActiveFailures = 1)
+        assertFalse(vm.state.value.isLoading)
+        vm.openStarterSheet("move-workout")
+        vm.onStarterDraftChanged("move-workout", "Move Thu to Sat")
+        assertEquals("move-workout", vm.ui.value.openStarterId)
+
+        coEvery { repository.starters() } returns starters.filterNot { it.id == "move-workout" }
+        vm.retryLoad()
+        runCurrent()
+
+        assertFalse(vm.state.value.isLoading)
+        assertEquals(listOf("workout-feedback"), vm.state.value.starters.map { it.id })
+        assertNull(vm.ui.value.openStarterId)
+        assertEquals("Move Thu to Sat", vm.ui.value.draftForStarter("move-workout").text)
+        vm.openStarterSheet("move-workout")
+        assertNull(vm.ui.value.openStarterId, "A starter no longer offered cannot be reopened")
+        vm.submitStarter("move-workout")
+        runCurrent()
+        coVerify(exactly = 0) { repository.createThreadRaw(any()) }
+    }
+
+    @Test
+    @DisplayName("StarterSheet callbacks carry the rendered sheet's id: a late submit or dismiss for X never acts on the open sheet Y")
+    fun starterSheetCallbacksFencedByRenderedId() = runTest {
+        val (_, vm) = createHarness()
+        vm.onStarterDraftChanged("workout-feedback", "Focus on squats")
+        vm.openStarterSheet("workout-feedback")
+        vm.dismissStarterSheet("workout-feedback")
+        vm.openStarterSheet("move-workout")
+        vm.onStarterDraftChanged("move-workout", "Move Thu to Sat")
+
+        vm.submitStarter("workout-feedback")
+        runCurrent()
+        coVerify(exactly = 0) { repository.createThreadRaw(any()) }
+        assertNull(vm.state.value.submission)
+        assertEquals("move-workout", vm.ui.value.openStarterId)
+
+        vm.dismissStarterSheet("workout-feedback")
+        assertEquals("move-workout", vm.ui.value.openStarterId)
+        assertEquals("Focus on squats", vm.ui.value.draftForStarter("workout-feedback").text)
+        assertEquals("Move Thu to Sat", vm.ui.value.draftForStarter("move-workout").text)
+    }
+
+    @Test
+    @DisplayName("StarterSheet explicit retryPendingReplay with the draft unchanged reuses the request id and its 201 clears only that starter's draft")
+    fun starterSheetExplicitRetryUnchangedDraft() = runTest {
+        val (_, vm) = createHarness()
+        val bodies = mutableListOf<CreateThreadRequestDto>()
+        val rawBodies = mutableListOf<String>()
+        captureCreateBodies(bodies, rawBodies) { n ->
+            if (n == 1) throw IOException("lost 201") else admission(92L, "att-92")
+        }
+        coEvery { repository.fetchLiveThread(92L) } returns FetchedAssistantThread(threadDetail(id = 92L), "{}")
+
+        vm.onNewThreadDraftChanged("Free-form draft")
+        vm.onStarterDraftChanged("workout-feedback", "Focus on squats")
+        vm.openStarterSheet("move-workout")
+        vm.onStarterDraftChanged("move-workout", "Move Thu to Sat")
+        vm.submitStarter("move-workout")
+        runCurrent()
+        val retainedId = vm.state.value.pendingReplays.single().clientRequestId
+        assertEquals("Move Thu to Sat", vm.ui.value.draftForStarter("move-workout").text)
+
+        vm.retryPendingReplay(retainedId)
+        runCurrent()
+
+        assertEquals(2, bodies.size)
+        assertEquals(rawBodies[0], rawBodies[1], "Explicit retry replays the exact raw body")
+        assertEquals(retainedId, bodies[1].clientRequestId)
+        assertEquals(92L, vm.state.value.selectedThreadId)
+        assertTrue(vm.state.value.pendingReplays.isEmpty())
+        assertEquals("", vm.ui.value.draftForStarter("move-workout").text)
+        assertEquals("Focus on squats", vm.ui.value.draftForStarter("workout-feedback").text)
+        assertEquals("Free-form draft", vm.ui.value.newThreadDraft.text)
+    }
+
+    @Test
+    @DisplayName("StarterSheet: with X's lost-201 replay retained, sending starter Y uses a fresh request id and Y's body, and Y's 201 clears only Y's draft")
+    fun starterSheetOtherStarterSendWhileReplayRetained() = runTest {
+        val (_, vm) = createHarness()
+        val bodies = mutableListOf<CreateThreadRequestDto>()
+        captureCreateBodies(bodies) { n ->
+            if (n == 1) throw IOException("lost 201") else admission(93L, "att-93")
+        }
+        coEvery { repository.fetchLiveThread(93L) } returns FetchedAssistantThread(threadDetail(id = 93L), "{}")
+
+        vm.openStarterSheet("move-workout")
+        vm.onStarterDraftChanged("move-workout", "Move Thu to Sat")
+        vm.submitStarter("move-workout")
+        runCurrent()
+        val retainedId = vm.state.value.pendingReplays.single().clientRequestId
+
+        vm.openStarterSheet("workout-feedback")
+        vm.onStarterDraftChanged("workout-feedback", "Focus on squats")
+        runCurrent()
+        assertEquals(retainedId, vm.state.value.pendingReplays.single().clientRequestId, "Editing Y keeps X's replay")
+        vm.submitStarter("workout-feedback")
+        runCurrent()
+
+        assertEquals(2, bodies.size)
+        assertTrue(bodies[1].clientRequestId != retainedId, "Y goes out with a fresh client_request_id")
+        assertEquals("workout-feedback", bodies[1].starterId)
+        assertEquals("Focus on squats", bodies[1].message)
+        assertEquals(93L, vm.state.value.selectedThreadId)
+        assertEquals("", vm.ui.value.draftForStarter("workout-feedback").text)
+        assertEquals("Move Thu to Sat", vm.ui.value.draftForStarter("move-workout").text)
+    }
+
+    @Test
+    @DisplayName("StarterSheet: with X's lost-201 replay retained, a provider-only change and then a model-only change each drop the slot, and the unchanged resend goes out fresh on the new target")
+    fun starterSheetResendAfterProviderChangeIsFresh() = runTest {
+        val (_, vm) = createHarness()
+        val bodies = mutableListOf<CreateThreadRequestDto>()
+        captureCreateBodies(bodies) { n ->
+            if (n <= 2) throw IOException("lost 201 #$n") else admission(94L, "att-94")
+        }
+        coEvery { repository.fetchLiveThread(94L) } returns FetchedAssistantThread(threadDetail(id = 94L), "{}")
+
+        vm.openStarterSheet("move-workout")
+        vm.onStarterDraftChanged("move-workout", "Move Thu to Sat")
+        vm.submitStarter("move-workout")
+        runCurrent()
+        val firstRetainedId = vm.state.value.pendingReplays.single().clientRequestId
+        assertEquals("agy", bodies[0].provider)
+        assertEquals("gemini-4-carbon-high", bodies[0].model)
+
+        // Phase 1: provider-only change (agy -> claude, model resolved by the store).
+        vm.selectProvider("claude")
+        runCurrent()
+        assertTrue(vm.state.value.pendingReplays.isEmpty(), "A provider change drops the retained NewThread replay")
+        val resolvedModel = vm.state.value.selectedModel
+        vm.openStarterSheet("move-workout")
+        vm.submitStarter("move-workout")
+        runCurrent()
+
+        assertEquals(2, bodies.size)
+        assertTrue(bodies[1].clientRequestId != firstRetainedId, "A changed provider never reuses the retained id")
+        assertEquals("claude", bodies[1].provider)
+        assertEquals(resolvedModel, bodies[1].model)
+        assertEquals("move-workout", bodies[1].starterId)
+        assertEquals("Move Thu to Sat", bodies[1].message)
+        val secondRetainedId = vm.state.value.pendingReplays.single().clientRequestId
+        assertEquals(bodies[1].clientRequestId, secondRetainedId)
+
+        // Phase 2: model-only change on the same provider.
+        assertTrue(resolvedModel != "claude-sonnet")
+        vm.selectModel("claude-sonnet")
+        runCurrent()
+        assertTrue(vm.state.value.pendingReplays.isEmpty(), "A model change drops the retained NewThread replay")
+        vm.openStarterSheet("move-workout")
+        vm.submitStarter("move-workout")
+        runCurrent()
+
+        assertEquals(3, bodies.size)
+        assertTrue(bodies[2].clientRequestId != secondRetainedId, "A changed model never reuses the retained id")
+        assertTrue(bodies[2].clientRequestId != firstRetainedId)
+        assertEquals("claude", bodies[2].provider)
+        assertEquals("claude-sonnet", bodies[2].model)
+        assertEquals("move-workout", bodies[2].starterId)
+        assertEquals("Move Thu to Sat", bodies[2].message)
+        assertTrue(vm.state.value.pendingReplays.isEmpty())
+        assertEquals("", vm.ui.value.draftForStarter("move-workout").text)
     }
 }

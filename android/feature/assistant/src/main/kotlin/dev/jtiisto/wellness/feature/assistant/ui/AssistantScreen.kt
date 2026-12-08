@@ -128,12 +128,10 @@ fun AssistantScreen(modifier: Modifier = Modifier) {
 
             else -> NewThreadView(
                 state = state,
-                selectedStarterId = ui.selectedStarterId,
                 draftText = ui.newThreadDraft.text,
                 onSelectProvider = viewModel::selectProvider,
                 onSelectModel = viewModel::selectModel,
-                onToggleStarter = viewModel::toggleStarter,
-                onClearStarter = viewModel::clearStarter,
+                onOpenStarter = viewModel::openStarterSheet,
                 onDraftChange = viewModel::onNewThreadDraftChanged,
                 onSend = viewModel::submitNewThread,
                 onCancelSubmissionLocally = viewModel::cancelSubmissionLocally,
@@ -151,6 +149,20 @@ fun AssistantScreen(modifier: Modifier = Modifier) {
             onRetry = viewModel::retryPendingReplay,
             onDiscard = viewModel::discardPendingReplay,
             onDismiss = viewModel::dismissPendingReplaysSheet,
+        )
+    }
+
+    val openStarter = AssistantUiLogic.starterById(state.starters, ui.openStarterId)
+    if (openStarter != null) {
+        val starterDraft = ui.draftForStarter(openStarter.id).text
+        StarterSheet(
+            starter = openStarter,
+            meta = AssistantUiLogic.starterSheetMeta(state),
+            draftText = starterDraft,
+            canSend = AssistantUiLogic.canSendStarter(state, openStarter.id, starterDraft),
+            onDraftChange = { text -> viewModel.onStarterDraftChanged(openStarter.id, text) },
+            onSend = { viewModel.submitStarter(openStarter.id) },
+            onDismiss = { viewModel.dismissStarterSheet(openStarter.id) },
         )
     }
 

@@ -352,41 +352,41 @@ class AssistantUiLogicTest {
             ),
         )
 
-        assertFalse(AssistantUiLogic.canSendNewThread(base, selectedStarterId = null, draftText = "   "))
-        assertTrue(AssistantUiLogic.canSendNewThread(base, selectedStarterId = null, draftText = "How was this week?"))
-        assertTrue(AssistantUiLogic.canSendNewThread(base, selectedStarterId = "workout-feedback", draftText = ""))
-        assertFalse(AssistantUiLogic.canSendNewThread(base, selectedStarterId = "move-workout", draftText = "  "))
-        assertTrue(AssistantUiLogic.canSendNewThread(base, selectedStarterId = "move-workout", draftText = "Move Thu to Sat"))
-        assertFalse(AssistantUiLogic.canSendNewThread(base, selectedStarterId = "missing-id", draftText = "hello"))
+        // Free-form composer: launch gate plus a non-blank draft, never a starter.
+        assertFalse(AssistantUiLogic.canSendNewThread(base, draftText = "   "))
+        assertTrue(AssistantUiLogic.canSendNewThread(base, draftText = "How was this week?"))
+        // StarterSheet: optional input sends blank, required input needs text, unknown starter never sends.
+        assertTrue(AssistantUiLogic.canSendStarter(base, starterId = "workout-feedback", draftText = ""))
+        assertFalse(AssistantUiLogic.canSendStarter(base, starterId = "move-workout", draftText = "  "))
+        assertTrue(AssistantUiLogic.canSendStarter(base, starterId = "move-workout", draftText = "Move Thu to Sat"))
+        assertFalse(AssistantUiLogic.canSendStarter(base, starterId = "missing-id", draftText = "hello"))
+        assertFalse(AssistantUiLogic.canSendStarter(base, starterId = null, draftText = "hello"))
 
-        assertFalse(
-            AssistantUiLogic.canSendNewThread(
-                base.copy(submission = SubmissionPhase.SyncingPreTurn()),
-                selectedStarterId = "workout-feedback",
-                draftText = "",
-            ),
+        // Shared launch gate: every guard blocks starter rows, the sheet SEND and the composer SEND alike.
+        assertTrue(AssistantUiLogic.canLaunchNewThread(base))
+        val blockedStates = listOf(
+            base.copy(submission = SubmissionPhase.SyncingPreTurn()),
+            base.copy(polledThreadId = 99L, isStalledPoll = false),
+            base.copy(selectedProvider = "codex"),
+            base.copy(isLoading = true),
+            base.copy(disabledError = "Assistant module disabled"),
+            base.copy(config = config.copy(providers = config.providers.map { it.copy(available = false) })),
         )
-        assertFalse(
-            AssistantUiLogic.canSendNewThread(
-                base.copy(polledThreadId = 99L, isStalledPoll = false),
-                selectedStarterId = "workout-feedback",
-                draftText = "",
-            ),
-        )
-        assertTrue(
-            AssistantUiLogic.canSendNewThread(
-                base.copy(polledThreadId = 99L, isStalledPoll = true),
-                selectedStarterId = "workout-feedback",
-                draftText = "",
-            ),
-        )
-        assertFalse(
-            AssistantUiLogic.canSendNewThread(
-                base.copy(selectedProvider = "codex"),
-                selectedStarterId = "workout-feedback",
-                draftText = "",
-            ),
-        )
+        for (blocked in blockedStates) {
+            assertFalse(AssistantUiLogic.canLaunchNewThread(blocked))
+            assertFalse(AssistantUiLogic.canSendStarter(blocked, starterId = "workout-feedback", draftText = ""))
+            assertFalse(AssistantUiLogic.canSendStarter(blocked, starterId = "move-workout", draftText = "Move Thu to Sat"))
+            assertFalse(AssistantUiLogic.canSendNewThread(blocked, draftText = "How was this week?"))
+        }
+        val stalled = base.copy(polledThreadId = 99L, isStalledPoll = true)
+        assertTrue(AssistantUiLogic.canLaunchNewThread(stalled))
+        assertTrue(AssistantUiLogic.canSendStarter(stalled, starterId = "workout-feedback", draftText = ""))
+        assertTrue(AssistantUiLogic.canSendNewThread(stalled, draftText = "How was this week?"))
+
+        // StarterSheet meta line: provider and model, provider only when the model is null.
+        assertEquals("AGY · GEMINI-4-CARBON-HIGH", AssistantUiLogic.starterSheetMeta(base))
+        assertEquals("AGY", AssistantUiLogic.starterSheetMeta(base.copy(selectedModel = null)))
+        assertEquals("", AssistantUiLogic.starterSheetMeta(base.copy(selectedProvider = null, selectedModel = null)))
 
         assertEquals("Ask about workouts, trends, or plan adjustments…", AssistantUiLogic.newThreadPlaceholder(null))
         assertEquals("Which session and target day?", AssistantUiLogic.newThreadPlaceholder(starters[0]))
@@ -398,7 +398,7 @@ class AssistantUiLogicTest {
             AssistantUiLogic.starterAccessibilityDescription(starters[0]),
         )
         assertEquals(
-            "Workout feedback, 1-tap. Review recent training",
+            "Workout feedback, optional note. Review recent training",
             AssistantUiLogic.starterAccessibilityDescription(starters[1]),
         )
         assertEquals("Delete conversation, Move workout", AssistantUiLogic.deleteConversationDescription("Move workout"))
@@ -784,5 +784,40 @@ class AssistantUiLogicTest {
             viewingThread = sampleThread(proposalOpen = true, proposalMessageId = 18L),
         )
         assertNull(AssistantUiLogic.reconcileUiState(openApplyModal, superseded).activeModal)
+    }
+
+    @Test
+    @DisplayName("reconcileUiState closes the StarterSheet when its starter leaves, the view leaves NEW_THREAD, or launch controls disable, and never drops a kept starter draft")
+    fun starterSheetReconciliation() {
+        val base = readyNewThreadState()
+        val drafts = mapOf(
+            "move-workout" to DraftState(text = "Move Thu to Sat", revision = 2L),
+            "workout-feedback" to DraftState(text = "Focus on squats", revision = 1L),
+        )
+        val open = AssistantUiState(openStarterId = "move-workout", starterDrafts = drafts)
+
+        // Still valid: unchanged instance.
+        assertTrue(AssistantUiLogic.reconcileUiState(open, base) === open)
+        // A stalled poll re-enables launch controls, so the sheet stays.
+        assertEquals("move-workout", AssistantUiLogic.reconcileUiState(open, base.copy(polledThreadId = 9L, isStalledPoll = true)).openStarterId)
+
+        val closingStates = listOf(
+            base.copy(starters = starters.filterNot { it.id == "move-workout" }),
+            base.copy(starters = emptyList()),
+            base.copy(view = AssistantView.HISTORY),
+            base.copy(view = AssistantView.THREAD, selectedThreadId = 7L),
+            base.copy(submission = SubmissionPhase.SyncingPreTurn()),
+            base.copy(polledThreadId = 9L, isStalledPoll = false),
+            base.copy(config = config.copy(providers = config.providers.map { it.copy(available = false) })),
+            base.copy(isLoading = true),
+        )
+        for (closing in closingStates) {
+            val next = AssistantUiLogic.reconcileUiState(open, closing)
+            assertNull(next.openStarterId)
+            assertEquals(drafts, next.starterDrafts, "Closing the sheet never deletes a kept starter draft")
+        }
+
+        assertEquals(DraftState(), AssistantUiState().draftForStarter("edit-plan"))
+        assertEquals(drafts["move-workout"], open.draftForStarter("move-workout"))
     }
 }

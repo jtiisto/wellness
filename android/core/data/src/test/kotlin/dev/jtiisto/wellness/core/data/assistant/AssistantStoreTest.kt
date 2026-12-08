@@ -2178,6 +2178,46 @@ class AssistantStoreTest {
     // Reusable Test Harness & Synthetic Fixture Builders (2030-01-* dates only)
     // =========================================================================
 
+    @Test
+    @DisplayName("invalidatePendingReplayForNewThread(owner) removes the NewThread replay only when the edited draft built it")
+    fun newThreadReplayInvalidationIsScopedToDraftOwner() = runTest {
+        val h = Harness(this)
+        h.bootForeground()
+        coEvery { h.repo.createThreadRaw(any()) } throws IOException("lost 201")
+
+        // Retained starter replay (move-workout): editing ANOTHER starter's draft keeps it.
+        h.store.startThread(message = "Move Thu to Sat", starterId = "move-workout", draftRevision = 2L)
+        runCurrent()
+        val starterReplayId = h.store.awaitPendingReplay()?.clientRequestId
+        assertTrue(starterReplayId != null)
+        h.store.invalidatePendingReplayForNewThread("workout-feedback")
+        runCurrent()
+        assertEquals(starterReplayId, h.store.awaitPendingReplay()?.clientRequestId, "Other starter's edit keeps the replay")
+
+        // Editing the free-form draft (null owner) keeps a starter replay.
+        h.store.invalidatePendingReplayForNewThread(starterId = null)
+        runCurrent()
+        assertEquals(starterReplayId, h.store.awaitPendingReplay()?.clientRequestId, "Free-form edit keeps a starter replay")
+
+        // Editing the owning starter's draft removes it.
+        h.store.invalidatePendingReplayForNewThread("move-workout")
+        runCurrent()
+        assertNull(h.store.awaitPendingReplay(), "Owning starter's edit removes the replay")
+
+        // Retained free-form replay: a starter edit keeps it, a free-form edit removes it.
+        h.store.startThread(message = "How was this week?", draftRevision = 5L)
+        runCurrent()
+        val freeFormReplayId = h.store.awaitPendingReplay()?.clientRequestId
+        assertTrue(freeFormReplayId != null && freeFormReplayId != starterReplayId)
+        h.store.invalidatePendingReplayForNewThread("move-workout")
+        runCurrent()
+        assertEquals(freeFormReplayId, h.store.awaitPendingReplay()?.clientRequestId, "Starter edit keeps a free-form replay")
+        h.store.invalidatePendingReplayForNewThread(starterId = null)
+        runCurrent()
+        assertNull(h.store.awaitPendingReplay(), "Free-form edit removes the free-form replay")
+        h.store.stopAndJoin()
+    }
+
     private class Harness(
         private val scope: TestScope,
         turnTimeoutSec: Int = 45,

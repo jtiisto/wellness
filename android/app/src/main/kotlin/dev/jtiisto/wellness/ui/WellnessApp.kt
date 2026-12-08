@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.material3.Icon
@@ -41,6 +42,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.CollectionInfo
 import androidx.compose.ui.semantics.CollectionItemInfo
 import androidx.compose.ui.semantics.Role
@@ -51,7 +53,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavDestination
 import androidx.navigation.NavDestination.Companion.hierarchy
@@ -91,6 +95,15 @@ import org.koin.compose.koinInject
  */
 @Immutable
 internal data class ShellChrome(val canvas: Color, val content: Color)
+
+/**
+ * Floor for the bar label's `TextAutoSize.StepBased`, stated explicitly against
+ * its ceiling: the floor never exceeds the eyebrow size ([maxFontSize]). Below a
+ * font scale of about 0.67 the 7dp floor converts to more than the eyebrow's
+ * 10.5sp, and the label then stays at the eyebrow size.
+ */
+internal fun navLabelMinFontSize(floor: TextUnit, maxFontSize: TextUnit): TextUnit =
+    if (floor.value > maxFontSize.value) maxFontSize else floor
 
 internal fun shellChrome(isDark: Boolean): ShellChrome = ShellChrome(
     canvas = if (isDark) LogbookDark.paper else LogbookLight.paper,
@@ -270,9 +283,22 @@ private fun StandardNavigationBar(
                 onClick = { onSelect(destination) },
                 icon = { Icon(destination.icon, contentDescription = null) },
                 label = {
+                    // Single line: a long label such as ASSISTANT steps down from
+                    // the eyebrow size instead of wrapping or clipping. The floor is
+                    // a physical 7dp so it does not grow with the system font scale
+                    // (shell-modules §2: at 360dp and 1.3x an 8sp floor clipped the T).
+                    val eyebrow = LogbookTheme.type.eyebrow
+                    val minLabelSize = with(LocalDensity.current) { LABEL_MIN_HEIGHT.toSp() }
                     Text(
                         text = destination.label.uppercase(),
-                        style = LogbookTheme.type.eyebrow,
+                        style = eyebrow,
+                        maxLines = 1,
+                        softWrap = false,
+                        autoSize = TextAutoSize.StepBased(
+                            minFontSize = navLabelMinFontSize(minLabelSize, eyebrow.fontSize),
+                            maxFontSize = eyebrow.fontSize,
+                            stepSize = LABEL_FONT_STEP,
+                        ),
                         modifier = Modifier.clearAndSetSemantics { },
                     )
                 },
@@ -427,3 +453,6 @@ private val SCROLLABLE_TAB_MIN_HEIGHT = 56.dp
 private val SCROLLABLE_TAB_H_PADDING = 12.dp
 private val SCROLLABLE_TAB_V_PADDING = 8.dp
 private val SCROLLABLE_TAB_ICON_GAP = 4.dp
+
+private val LABEL_MIN_HEIGHT = 7.dp
+private val LABEL_FONT_STEP = 0.25.sp

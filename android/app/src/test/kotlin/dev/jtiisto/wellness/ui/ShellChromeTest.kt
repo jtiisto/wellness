@@ -2,6 +2,7 @@ package dev.jtiisto.wellness.ui
 
 import dev.jtiisto.wellness.core.ui.theme.LogbookDark
 import dev.jtiisto.wellness.core.ui.theme.LogbookLight
+import androidx.compose.ui.unit.sp
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
@@ -34,5 +35,13 @@ class ShellChromeTest {
     fun startTabIsJournal() {
         assertEquals("journal", startTab.route)
         assertEquals(defaultDestinations.first(), startTab)
+    }
+
+    @Test
+    @DisplayName("the bar label's autosize floor never exceeds the eyebrow size")
+    fun navLabelFloorClampedToMax() {
+        assertEquals(5.5.sp, navLabelMinFontSize(5.5.sp, 10.5.sp))
+        assertEquals(10.5.sp, navLabelMinFontSize(10.5.sp, 10.5.sp))
+        assertEquals(10.5.sp, navLabelMinFontSize(11.2.sp, 10.5.sp))
     }
 }

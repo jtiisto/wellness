@@ -17,8 +17,8 @@ import java.time.ZoneId
  *
  * App-lived turn lifecycles, polling, pre-turn sync barrier execution, and
  * idempotent `client_request_id` replay stay inside [AssistantStore]. This
- * ViewModel owns revision-fenced text drafts (`newThreadDraft`, `threadDrafts`),
- * starter selection, and proposal/attempt-bound modal & confirmation states.
+ * ViewModel owns revision-fenced text drafts (`newThreadDraft`, `starterDrafts`,
+ * `threadDrafts`), the open `StarterSheet`, and proposal/attempt-bound modal & confirmation states.
  *
  * Every mutation callback carries the exact rendered `(threadId, proposalMessageId)`
  * / `expectedAttemptId` / modal identity so a tap delivered before recomposition
@@ -88,62 +88,95 @@ class AssistantViewModel(
 
     fun selectModel(modelId: String?) = store.selectModel(modelId)
 
-    fun toggleStarter(starterId: String) {
-        _ui.update { cur ->
-            val next = if (cur.selectedStarterId == starterId) null else starterId
-            cur.copy(selectedStarterId = next)
-        }
-        store.invalidatePendingReplayForNewThread()
+    /**
+     * Opens the `StarterSheet` for [starterId] (`specs/assistant.md` §4.2); a tap is
+     * ignored while launch controls are disabled or the starter is unknown.
+     */
+    fun openStarterSheet(starterId: String) {
+        val storeState = state.value
+        if (storeState.view != AssistantView.NEW_THREAD) return
+        if (!AssistantUiLogic.canLaunchNewThread(storeState)) return
+        if (storeState.starters.none { it.id == starterId }) return
+        _ui.update { it.copy(openStarterId = starterId) }
     }
 
-    fun clearStarter() {
-        if (_ui.value.selectedStarterId == null) return
-        _ui.update { it.copy(selectedStarterId = null) }
-        store.invalidatePendingReplayForNewThread()
+    /**
+     * `BACK`, swipe-dismiss and system Back on the sheet rendered for [starterId]:
+     * closes it and keeps the draft. Ignored when another sheet has replaced it.
+     */
+    fun dismissStarterSheet(starterId: String) {
+        _ui.update { cur -> if (cur.openStarterId == starterId) cur.copy(openStarterId = null) else cur }
+    }
+
+    fun onStarterDraftChanged(starterId: String, text: String) {
+        if (_ui.value.draftForStarter(starterId).text == text) return
+        _ui.update { cur ->
+            val updated = cur.draftForStarter(starterId).updateText(text)
+            cur.copy(starterDrafts = cur.starterDrafts + (starterId to updated))
+        }
+        store.invalidatePendingReplayForNewThread(starterId)
     }
 
     fun onNewThreadDraftChanged(text: String) {
         if (_ui.value.newThreadDraft.text == text) return
         _ui.update { cur -> cur.copy(newThreadDraft = cur.newThreadDraft.updateText(text)) }
-        store.invalidatePendingReplayForNewThread()
+        store.invalidatePendingReplayForNewThread(starterId = null)
     }
 
+    /** Free-form composer `SEND`: never carries `starter_id`, never touches `starterDrafts`. */
     fun submitNewThread() {
         val storeState = state.value
         val uiSnapshot = _ui.value
-        if (!AssistantUiLogic.canSendNewThread(
-                state = storeState,
-                selectedStarterId = uiSnapshot.selectedStarterId,
-                draftText = uiSnapshot.newThreadDraft.text,
-            )
-        ) {
-            return
-        }
-        val submittedRevision = uiSnapshot.newThreadDraft.revision
-        val submittedStarterId = uiSnapshot.selectedStarterId
-        val messageOrNull = uiSnapshot.newThreadDraft.text.trim().takeIf { it.isNotEmpty() }
+        if (!AssistantUiLogic.canSendNewThread(storeState, uiSnapshot.newThreadDraft.text)) return
+        val messageOrNull = uiSnapshot.newThreadDraft.text.trim().takeIf { it.isNotEmpty() } ?: return
 
         store.startThread(
             message = messageOrNull,
-            starterId = submittedStarterId,
-            draftRevision = submittedRevision,
+            starterId = null,
+            draftRevision = uiSnapshot.newThreadDraft.revision,
             validateKnownState = true,
             onAccepted = { acceptedRev ->
                 _ui.update { cur ->
-                    val sameDraftRevision = cur.newThreadDraft.revision == acceptedRev
-                    val clearedDraft = cur.newThreadDraft.clearIfMatches(acceptedRev)
-                    val nextStarter = if (sameDraftRevision && cur.selectedStarterId == submittedStarterId) {
-                        null
-                    } else {
-                        cur.selectedStarterId
-                    }
-                    cur.copy(
-                        newThreadDraft = clearedDraft,
-                        selectedStarterId = nextStarter,
-                    )
+                    val cleared = cur.newThreadDraft.clearIfMatches(acceptedRev)
+                    if (cleared == cur.newThreadDraft) cur else cur.copy(newThreadDraft = cleared)
                 }
             },
         )
+    }
+
+    /**
+     * `StarterSheet` `SEND` for the sheet rendered for [starterId] (ignored when
+     * another sheet has replaced it): closes the sheet, then runs the same
+     * `PreTurnSyncBarrier` → `POST /threads` path as a free-form send with
+     * `starter_id` and the trimmed text (omitted when blank). A `201` clears only
+     * this starter's draft, and only at the submitted revision.
+     */
+    fun submitStarter(starterId: String) {
+        val storeState = state.value
+        val reconciled = AssistantUiLogic.reconcileUiState(_ui.value, storeState)
+        if (reconciled != _ui.value) {
+            _ui.value = reconciled
+        }
+        if (reconciled.openStarterId != starterId) return
+        val draft = reconciled.draftForStarter(starterId)
+        if (!AssistantUiLogic.canSendStarter(storeState, starterId, draft.text)) return
+
+        _ui.update { it.copy(openStarterId = null) }
+        store.startThread(
+            message = draft.text.trim().takeIf { it.isNotEmpty() },
+            starterId = starterId,
+            draftRevision = draft.revision,
+            validateKnownState = true,
+            onAccepted = { acceptedRev -> clearStarterDraftOnAccepted(starterId, acceptedRev) },
+        )
+    }
+
+    private fun clearStarterDraftOnAccepted(starterId: String, acceptedRevision: Long) {
+        _ui.update { cur ->
+            val existing = cur.starterDrafts[starterId] ?: return@update cur
+            val next = existing.clearIfMatches(acceptedRevision)
+            if (next == existing) cur else cur.copy(starterDrafts = cur.starterDrafts + (starterId to next))
+        }
     }
 
     // ---- THREAD drafts & same-thread commands ------------------------------

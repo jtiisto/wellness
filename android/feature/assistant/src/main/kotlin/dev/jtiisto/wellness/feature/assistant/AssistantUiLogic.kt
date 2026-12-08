@@ -88,7 +88,10 @@ sealed interface AssistantModal {
 
 data class AssistantUiState(
     val newThreadDraft: DraftState = DraftState(),
-    val selectedStarterId: String? = null,
+    /** Starter whose `StarterSheet` is open on `NEW_THREAD` (`specs/assistant.md` §4.2). */
+    val openStarterId: String? = null,
+    /** One revision-fenced draft per starter id, kept across sheet closes (§4.1). */
+    val starterDrafts: Map<String, DraftState> = emptyMap(),
     val threadDrafts: Map<Long, DraftState> = emptyMap(),
     val activeModal: AssistantModal? = null,
     val stopConfirmation: StopConfirmationState? = null,
@@ -96,6 +99,8 @@ data class AssistantUiState(
     val showPendingReplaysSheet: Boolean = false,
 ) {
     fun draftForThread(threadId: Long): DraftState = threadDrafts[threadId] ?: DraftState()
+
+    fun draftForStarter(starterId: String): DraftState = starterDrafts[starterId] ?: DraftState()
 }
 
 sealed interface ComposerMode {
@@ -518,36 +523,60 @@ object AssistantUiLogic {
         -> null
     }
 
-    fun selectedStarter(
+    fun starterById(
         starters: List<AssistantStarterDto>,
-        selectedStarterId: String?,
+        starterId: String?,
     ): AssistantStarterDto? =
-        selectedStarterId?.let { id -> starters.firstOrNull { it.id == id } }
+        starterId?.let { id -> starters.firstOrNull { it.id == id } }
 
-    fun newThreadPlaceholder(selectedStarter: AssistantStarterDto?): String = when {
-        selectedStarter == null -> "Ask about workouts, trends, or plan adjustments…"
-        !selectedStarter.placeholder.isNullOrBlank() -> selectedStarter.placeholder!!
-        selectedStarter.requiresInput -> "Add details for ${selectedStarter.label}…"
-        else -> "Optional focus or question for ${selectedStarter.label}…"
+    fun newThreadPlaceholder(starter: AssistantStarterDto?): String = when {
+        starter == null -> "Ask about workouts, trends, or plan adjustments…"
+        !starter.placeholder.isNullOrBlank() -> starter.placeholder!!
+        starter.requiresInput -> "Add details for ${starter.label}…"
+        else -> "Optional focus or question for ${starter.label}…"
     }
 
-    fun canSendNewThread(
-        state: AssistantState,
-        selectedStarterId: String?,
-        draftText: String,
-    ): Boolean {
+    /**
+     * Shared `NEW_THREAD` launch-control gate (starter rows, composer `SEND`,
+     * `StarterSheet` `SEND`; `specs/assistant.md` §4.2): disabled while
+     * `submission != null || (polledThreadId != null && !isStalledPoll) ||
+     * availableProviders.isEmpty()`, and while loading, disabled, or the selected
+     * provider is not explicitly available.
+     */
+    fun canLaunchNewThread(state: AssistantState): Boolean {
         if (state.isLoading || state.disabledError != null) return false
         if (state.submission != null) return false
         if (hasBlockingActivePoll(state)) return false
         if (availableProviders(state.config).isEmpty()) return false
-        if (!isProviderExplicitlyAvailable(state.config, state.selectedProvider)) return false
-
-        if (selectedStarterId != null) {
-            val starter = selectedStarter(state.starters, selectedStarterId) ?: return false
-            return if (starter.requiresInput) draftText.isNotBlank() else true
-        }
-        return draftText.isNotBlank()
+        return isProviderExplicitlyAvailable(state.config, state.selectedProvider)
     }
+
+    /** Free-form composer `SEND`: launch gate plus a non-blank draft; never a starter. */
+    fun canSendNewThread(state: AssistantState, draftText: String): Boolean =
+        canLaunchNewThread(state) && draftText.isNotBlank()
+
+    /**
+     * `StarterSheet` `SEND`: launch gate plus text when the starter
+     * `requiresInput`; optional otherwise. A starter no longer in `starters` never sends.
+     */
+    fun canSendStarter(
+        state: AssistantState,
+        starterId: String?,
+        draftText: String,
+    ): Boolean {
+        if (!canLaunchNewThread(state)) return false
+        val starter = starterById(state.starters, starterId) ?: return false
+        return !starter.requiresInput || draftText.isNotBlank()
+    }
+
+    /**
+     * Mono meta line of the `StarterSheet`: provider and model selected on
+     * `NEW_THREAD` (`CLAUDE · FABLE`), provider only when the model is `null`.
+     */
+    fun starterSheetMeta(state: AssistantState): String = buildList {
+        state.selectedProvider?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it.uppercase()) }
+        state.selectedModel?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it.uppercase()) }
+    }.joinToString(" · ")
 
     fun headerEyebrow(state: AssistantState): String = when {
         state.disabledError != null -> "unavailable"
@@ -563,7 +592,7 @@ object AssistantUiLogic {
     }
 
     fun starterAccessibilityDescription(starter: AssistantStarterDto): String {
-        val mode = if (starter.requiresInput) "requires details" else "1-tap"
+        val mode = if (starter.requiresInput) "requires details" else "optional note"
         return if (starter.description.isNotBlank()) {
             "${starter.label}, $mode. ${starter.description}"
         } else {
@@ -968,10 +997,12 @@ object AssistantUiLogic {
             state.view == AssistantView.HISTORY &&
                 (state.isLoading || canDeleteHistoryThread(state, id))
         }
-        val nextStarter = ui.selectedStarterId?.takeIf { starterId ->
-            state.isLoading ||
-                state.config == null ||
-                state.starters.isEmpty() ||
+        // The StarterSheet closes when its starter leaves `starters`, the view leaves
+        // NEW_THREAD, or launch controls disable (§4.2). Closing never touches
+        // `starterDrafts`: a kept draft is restored when the starter is reopened.
+        val nextStarter = ui.openStarterId?.takeIf { starterId ->
+            state.view == AssistantView.NEW_THREAD &&
+                canLaunchNewThread(state) &&
                 state.starters.any { it.id == starterId }
         }
         val nextPendingSheet = ui.showPendingReplaysSheet &&
@@ -980,7 +1011,7 @@ object AssistantUiLogic {
         if (nextModal == ui.activeModal &&
             nextStop == ui.stopConfirmation &&
             nextDelete == ui.confirmDeleteThreadId &&
-            nextStarter == ui.selectedStarterId &&
+            nextStarter == ui.openStarterId &&
             nextPendingSheet == ui.showPendingReplaysSheet
         ) {
             return ui
@@ -989,7 +1020,7 @@ object AssistantUiLogic {
             activeModal = nextModal,
             stopConfirmation = nextStop,
             confirmDeleteThreadId = nextDelete,
-            selectedStarterId = nextStarter,
+            openStarterId = nextStarter,
             showPendingReplaysSheet = nextPendingSheet,
         )
     }

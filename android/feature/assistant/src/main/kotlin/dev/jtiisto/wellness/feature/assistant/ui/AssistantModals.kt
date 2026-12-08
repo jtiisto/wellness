@@ -17,6 +17,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import dev.jtiisto.wellness.core.data.assistant.AssistantProviderDto
+import dev.jtiisto.wellness.core.data.assistant.AssistantStarterDto
 import dev.jtiisto.wellness.core.data.assistant.PendingReplayInfo
 import dev.jtiisto.wellness.core.ui.theme.InkButton
 import dev.jtiisto.wellness.core.ui.theme.InkOutlineButton
@@ -27,6 +28,7 @@ import dev.jtiisto.wellness.core.ui.theme.LogbookTheme
 import dev.jtiisto.wellness.core.ui.theme.WellnessDenseField
 import dev.jtiisto.wellness.core.ui.theme.bottomRule
 import dev.jtiisto.wellness.feature.assistant.AssistantModal
+import dev.jtiisto.wellness.feature.assistant.AssistantUiLogic
 import dev.jtiisto.wellness.feature.assistant.StopDialogCopy
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -302,6 +304,86 @@ internal fun AssistantModalHost(
                 TextButton(onClick = onDismiss) { Text("Back") }
             },
         )
+    }
+}
+
+/**
+ * `StarterSheet` (`specs/assistant.md` §4.2): one starter's prompt, its own draft,
+ * and `BACK` / `SEND`. Same chrome as `ContinueThreadSheet`; send gating lives in
+ * `AssistantUiLogic.canSendStarter`.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun StarterSheet(
+    starter: AssistantStarterDto,
+    meta: String,
+    draftText: String,
+    canSend: Boolean,
+    onDraftChange: (String) -> Unit,
+    onSend: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val palette = LogbookTheme.palette
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = palette.paper,
+        contentColor = palette.ink,
+        shape = LogbookShapes.square,
+        dragHandle = { LogbookSheetHandle() },
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(start = SHEET_PADDING, end = SHEET_PADDING, bottom = SHEET_BOTTOM),
+            verticalArrangement = Arrangement.spacedBy(LogbookSpace.grid * 2),
+        ) {
+            Text(
+                text = starter.label.uppercase(),
+                style = LogbookTheme.type.section,
+                color = palette.ink,
+            )
+            if (starter.description.isNotBlank()) {
+                Text(
+                    text = starter.description,
+                    style = LogbookTheme.type.body,
+                    color = palette.inkSoft,
+                )
+            }
+            if (meta.isNotEmpty()) {
+                Text(
+                    text = meta,
+                    style = LogbookTheme.type.meta,
+                    color = palette.inkSoft,
+                )
+            }
+            WellnessDenseField(
+                value = draftText,
+                onValueChange = onDraftChange,
+                multiLine = true,
+                placeholder = AssistantUiLogic.newThreadPlaceholder(starter),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .bottomRule(palette.rule)
+                    .padding(vertical = LogbookSpace.grid * 1.5f),
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(LogbookSpace.grid * 2),
+            ) {
+                InkOutlineButton(
+                    label = "Back",
+                    onClick = onDismiss,
+                    modifier = Modifier.weight(1f),
+                )
+                InkButton(
+                    label = "Send",
+                    onClick = onSend,
+                    enabled = canSend,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+        }
     }
 }
 

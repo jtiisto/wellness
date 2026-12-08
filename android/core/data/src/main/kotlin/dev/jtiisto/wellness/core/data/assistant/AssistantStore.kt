@@ -457,14 +457,20 @@ class AssistantStore(
     }
 
     /**
-     * Scoped replay invalidation for `NEW_THREAD` draft/starter/provider changes:
-     * clears only a non-write-capable [ReplaySlotKey.NewThread] replay, never
-     * discarding an existing thread's retained replay.
+     * Scoped replay invalidation for an edit to one `NEW_THREAD` draft
+     * (`specs/assistant.md` §3 rule 2): clears the [ReplaySlotKey.NewThread]
+     * replay only when it is a non-write-capable [ReplayTarget.CreateThread] built
+     * from the edited draft, i.e. its `starterId` equals [starterId] (`null` =
+     * the free-form `newThreadDraft`). Editing any other starter's draft, or the
+     * free-form draft while a starter command is retained (and vice versa), keeps
+     * the retained `client_request_id`. Never touches an existing thread's replay.
      */
-    fun invalidatePendingReplayForNewThread() {
+    fun invalidatePendingReplayForNewThread(starterId: String?) {
         if (stopped) return
         control.launch {
             val cur = pendingReplaysBySlot[ReplaySlotKey.NewThread] ?: return@launch
+            val target = cur.target as? ReplayTarget.CreateThread ?: return@launch
+            if (target.starterId != starterId) return@launch
             if (!cur.isWriteCapable) {
                 removePendingReplay(ReplaySlotKey.NewThread)
             }
