@@ -1,8 +1,10 @@
 package dev.jtiisto.wellness.core.ui.markdown
 
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
 import dev.jtiisto.wellness.core.ui.theme.InkJudgment
 import dev.jtiisto.wellness.core.ui.theme.LogbookLight
+import dev.jtiisto.wellness.core.ui.theme.LogbookSpace
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -332,8 +334,80 @@ class MarkdownParserTest {
         assertEquals(0, MarkdownParser.headingRank(level = 2, topLevel = 2))
         assertEquals(1, MarkdownParser.headingRank(level = 3, topLevel = 2))
         assertEquals(2, MarkdownParser.headingRank(level = 4, topLevel = 2))
-        assertEquals(2, MarkdownParser.headingRank(level = 6, topLevel = 2))
+        assertEquals(3, MarkdownParser.headingRank(level = 5, topLevel = 2))
+        assertEquals(3, MarkdownParser.headingRank(level = 6, topLevel = 2))
         assertEquals(0, MarkdownParser.headingRank(level = 1, topLevel = 2))
+    }
+
+    private fun heading(level: Int) = MarkdownBlock.Heading(level, listOf(MarkdownInline.Text("Heading")))
+
+    private val paragraph = MarkdownBlock.Paragraph(listOf(MarkdownInline.Text("Fixture prose")))
+
+    @Test
+    @DisplayName("blockGap: a top-rank heading opens a group with 18dp above it")
+    fun blockGapTopHeading() {
+        assertEquals(18.dp, blockGap(paragraph, heading(2), topLevel = 2, inListItem = false))
+        assertEquals(LogbookSpace.group, blockGap(paragraph, heading(2), topLevel = 2, inListItem = false))
+    }
+
+    @Test
+    @DisplayName("blockGap: any other heading gets 12dp above it")
+    fun blockGapSubHeading() {
+        assertEquals(12.dp, blockGap(paragraph, heading(3), topLevel = 2, inListItem = false))
+        assertEquals(12.dp, blockGap(paragraph, heading(6), topLevel = 2, inListItem = false))
+    }
+
+    @Test
+    @DisplayName("blockGap: blocks inside one list item sit 4dp apart")
+    fun blockGapInListItem() {
+        assertEquals(4.dp, blockGap(paragraph, paragraph, topLevel = 2, inListItem = true))
+    }
+
+    @Test
+    @DisplayName("blockGap: a rank 1, 2 or 3 heading binds 4dp to the block it heads")
+    fun blockGapAfterSubHeading() {
+        assertEquals(4.dp, blockGap(heading(3), paragraph, topLevel = 2, inListItem = false))
+        assertEquals(4.dp, blockGap(heading(4), paragraph, topLevel = 2, inListItem = false))
+        assertEquals(4.dp, blockGap(heading(5), paragraph, topLevel = 2, inListItem = false))
+        assertEquals(4.dp, blockGap(heading(6), paragraph, topLevel = 2, inListItem = false))
+    }
+
+    @Test
+    @DisplayName("blockGap: everything else is 8dp, a top-rank heading to its paragraph included")
+    fun blockGapOtherwise() {
+        assertEquals(8.dp, blockGap(paragraph, paragraph, topLevel = 2, inListItem = false))
+        assertEquals(8.dp, blockGap(heading(2), paragraph, topLevel = 2, inListItem = false))
+        assertEquals(8.dp, blockGap(MarkdownBlock.Rule, MarkdownBlock.CodeBlock("x"), topLevel = 1, inListItem = false))
+    }
+
+    @Test
+    @DisplayName("blockGap: first match wins, so a heading beats the list-item and sub-heading rules")
+    fun blockGapPrecedence() {
+        assertEquals(18.dp, blockGap(paragraph, heading(2), topLevel = 2, inListItem = true))
+        assertEquals(12.dp, blockGap(paragraph, heading(3), topLevel = 2, inListItem = true))
+        assertEquals(12.dp, blockGap(heading(3), heading(4), topLevel = 2, inListItem = false))
+        assertEquals(18.dp, blockGap(heading(3), heading(2), topLevel = 2, inListItem = false))
+        assertEquals(4.dp, blockGap(heading(2), paragraph, topLevel = 2, inListItem = true))
+    }
+
+    @Test
+    @DisplayName("lastOrderedMarker: the widest marker is the last one, and an empty list has none")
+    fun lastOrderedMarkerIsTheWidest() {
+        fun list(start: Int, count: Int) = MarkdownBlock.OrderedList(start, List(count) { listOf(paragraph) })
+        assertEquals("11.", lastOrderedMarker(list(start = 1, count = 11)))
+        assertEquals("1000.", lastOrderedMarker(list(start = 998, count = 3)))
+        assertEquals("1.", lastOrderedMarker(list(start = 1, count = 1)))
+        assertEquals("7.", lastOrderedMarker(list(start = 7, count = 1)))
+        assertEquals(null, lastOrderedMarker(list(start = 1, count = 0)))
+    }
+
+    @Test
+    @DisplayName("blockGap: rank is relative to the document's top level")
+    fun blockGapRankIsRelative() {
+        assertEquals(18.dp, blockGap(paragraph, heading(2), topLevel = 2, inListItem = false))
+        assertEquals(12.dp, blockGap(paragraph, heading(2), topLevel = 1, inListItem = false))
+        assertEquals(8.dp, blockGap(heading(2), paragraph, topLevel = 2, inListItem = false))
+        assertEquals(4.dp, blockGap(heading(2), paragraph, topLevel = 1, inListItem = false))
     }
 
     @Test

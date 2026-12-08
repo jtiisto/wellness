@@ -167,15 +167,16 @@ class AnalysisUiLogicTest {
     }
 
     @Test
-    @DisplayName("headings rank relative to that top, and everything deeper than two shares a face")
+    @DisplayName("headings rank relative to that top, and everything three or more below it shares a face")
     fun headingRanks() {
         assertEquals(0, AnalysisUiLogic.headingRank(level = 2, topLevel = 2))
         assertEquals(1, AnalysisUiLogic.headingRank(level = 3, topLevel = 2))
         assertEquals(2, AnalysisUiLogic.headingRank(level = 4, topLevel = 2))
+        assertEquals(3, AnalysisUiLogic.headingRank(level = 5, topLevel = 2))
         assertEquals(
-            2,
+            3,
             AnalysisUiLogic.headingRank(level = 6, topLevel = 2),
-            "the ramp bottoms out; an H6 is not a fourth kind of heading",
+            "the ramp bottoms out at rank 3; an H6 is not a fifth kind of heading",
         )
         assertEquals(
             0,

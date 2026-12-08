@@ -665,9 +665,31 @@ created, not changed:
 
 ### Report renderer
 
-- **Headings**: the top content level renders display-caps (~15sp) over a
-  `rule-strong` hairline; the next level body semibold; deeper levels body
-  medium. LLM structure reads as Logbook sections.
+- **Headings** rank against the report's own shallowest level (judgment call
+  7) and take one of four faces, so that LLM structure reads as Logbook
+  sections. (Owner, 2026-12-08: the earlier ramp set every sub-heading in the
+  13sp body face, semibold then medium, and sub-headings read as body text.)
+
+  | Rank (`headingRank`) | Face |
+  |---|---|
+  | 0, the top content level | display-caps (~15sp) over a `rule-strong` hairline |
+  | 1 | `name` (14.5/19sp), ink |
+  | 2 | `body` semibold, ink |
+  | 3 and deeper | `eyebrow` caps, ink-soft |
+- **Spacing** between blocks is one pure function,
+  `blockGap(prev, next, topLevel, inListItem)`, and the renderer draws no other
+  vertical space between blocks: a heading has no padding of its own above
+  it, and the first block has no gap above it. The one exception is the
+  thematic break, which keeps `8dp` of its own above and below its hairline
+  on top of the gap, as before. First match wins:
+
+  | Case | Gap |
+  |---|---|
+  | `next` is a rank 0 heading | `LogbookSpace.group` (18dp) |
+  | `next` is any other heading | 12dp |
+  | inside a list item | 4dp |
+  | `prev` is a rank 1 or deeper heading | 4dp (a sub-heading binds to what it heads) |
+  | otherwise | 8dp |
 - **Quote blocks = marginalia** (italic ink-soft, 2dp `rule-strong` left
   border) — the execution-note treatment: an aside speaking to the reader.
 - **Code blocks**: mono between top/bottom hairline rules, no fill, no box.
@@ -676,8 +698,20 @@ created, not changed:
   header over a `rule-strong` hairline, hairline row rules, no cell
   backgrounds or zebra; first column body-face Start-aligned, numeric
   columns End-aligned (table alignment is the caller's statement).
-- Lists: en-dash ink-soft markers (the `•` retires); thematic break =
-  `rule-strong` hairline; status lines per the token section.
+- Lists: en-dash ink-soft markers (the `•` retires) in a 16dp gutter, 4dp
+  between items. Ordered lists set mono numbers in one gutter per list: the
+  measured width of the list's last marker (the widest, the digits being
+  mono) in the `data` style, plus `8dp`. The marker is one line that never
+  wraps. No fixed width holds: `10.` in 12.5sp Plex Mono (advance 0.6em) is
+  22.5dp wide at 1.0x and wrapped inside the earlier 16dp gutter; it is about
+  29dp at a 1.3x font scale; and under Android's non-linear font scaling a
+  gutter stated in `sp` grows more slowly than the 12.5sp text it holds
+  (`24.sp` is 26.4dp at 1.3x), so only a measurement keeps `10.`, `100.` and a
+  list that starts at `998` whole. The gutter is taken before the item text,
+  so where the column is narrower than the gutters need (ordered lists nested
+  several deep at a large font scale) the innermost marker clips and its text
+  gets no width; accepted, reports do not nest that deep. Thematic break = `rule-strong` hairline;
+  status lines per the token section.
 - Failed report: ink + mono `!` (never `palette.error`); Try Again =
   outlined ink button.
 

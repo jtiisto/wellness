@@ -1579,6 +1579,13 @@ def build_assistant_contract(local_date: str, clock_line: str, sync_note: str | 
         "markdown plan files consistent.\n"
         "- Status markers: use `[ok]`, `[watch]`, and `[act]` instead of colored status "
         "emoji.\n"
+        "\n"
+        "Format (rendered as Markdown on a phone):\n"
+        "- First line: the verdict in one sentence.\n"
+        "- Then `##` sections with short titles; `###` only inside a long section.\n"
+        "- Short bullets, one idea each; status markers start the line.\n"
+        "- Tables only for numeric comparisons, at most 3 short columns.\n"
+        "- No code blocks, no links, no closing summary.\n"
         "</assistant_contract>"
     )
 

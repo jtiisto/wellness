@@ -27,7 +27,7 @@ Lifted from `:feature:analysis/markdown/{ReportModel.kt, AnalysisMarkdown.kt}` a
 - `MarkdownBlock`, `MarkdownInline`, `StatusLevel` (`OK`, `WATCH`, `ACT`).
 - `parseMarkdown(source: String?): List<MarkdownBlock>` — returns `emptyList()` on `null`/blank; CommonMark 0.24.0 + GFM tables AST walker; raw HTML stays inert text (no WebView); recognizes `[ok]`/`[watch]`/`[act]` wire tokens plus legacy emoji+word pairs outside code spans.
 - `@Composable fun MarkdownBody(blocks: List<MarkdownBlock>, modifier: Modifier = Modifier)` + pure JVM-testable `buildMarkdownAnnotatedString`.
-- `:feature:analysis` delegates directly to `:core:ui`; `android/specs/analysis.md` carries a v2.3 note recording the move.
+- `:feature:analysis` delegates directly to `:core:ui`; `android/specs/analysis.md` carries a v2.3 note recording the move. The pass-through `ReportBody` wrapper left behind by the lift was deleted on 2026-12-08 (analysis.md v2.4); `ReportViewScreen` calls `MarkdownBody`.
 
 ### 2. `:core:data` — `shell/` vertical
 

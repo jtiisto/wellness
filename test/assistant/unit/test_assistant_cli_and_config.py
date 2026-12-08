@@ -38,6 +38,7 @@ from modules.assistant_cli import (
     CliTurnError,
     NdjsonStreamParser,
     PromptTooLargeError,
+    build_assistant_contract,
     build_proposal_snapshot,
     build_vetted_mcp_servers,
     compose_followup_prompt,
@@ -1168,6 +1169,69 @@ class TestPromptComposition:
                 user_message="é" * 50_000,  # 100,000 UTF-8 bytes
                 sync_note=None,
             )
+
+    FORMAT_BLOCK_LINES = (
+        "Format (rendered as Markdown on a phone):",
+        "- First line: the verdict in one sentence.",
+        "- Then `##` sections with short titles; `###` only inside a long section.",
+        "- Short bullets, one idea each; status markers start the line.",
+        "- Tables only for numeric comparisons, at most 3 short columns.",
+        "- No code blocks, no links, no closing summary.",
+    )
+
+    def _format_block(self) -> str:
+        return "\n".join(self.FORMAT_BLOCK_LINES)
+
+    def test_contract_ends_with_format_block_inside_contract(self):
+        contract = build_assistant_contract(
+            "2030-01-15", "2030-01-15 (Tuesday) 10:30 UTC", None
+        )
+        for line in self.FORMAT_BLOCK_LINES:
+            assert line in contract.splitlines()
+        block = self._format_block()
+        start = contract.index("<assistant_contract>")
+        end = contract.index("</assistant_contract>")
+        status_idx = contract.index("- Status markers: use `[ok]`, `[watch]`, and `[act]`")
+        block_idx = contract.index(block)
+        assert start < status_idx < block_idx < end
+        # Blank line separates the policy list from the block; the block closes the contract.
+        assert contract[:block_idx].endswith("emoji.\n\n")
+        assert contract.endswith(block + "\n</assistant_contract>")
+
+    def test_format_block_in_turn1_and_fork_but_not_followup(self):
+        local_date = "2030-01-15"
+        clock_line = "2030-01-15 (Tuesday) 10:30 UTC"
+        block = self._format_block()
+
+        _, _, turn1 = compose_turn1_prompt(
+            local_date=local_date,
+            clock_line=clock_line,
+            starter=None,
+            user_message="How did 2030-01-14 go?",
+            sync_note=None,
+        )
+        assert block in turn1
+
+        _, _, _, fork = compose_fork_prompt(
+            source_title="Fixture thread",
+            completed_pairs=[("USER_TURN_0", "ASSISTANT_TURN_0")],
+            action="message",
+            local_date=local_date,
+            clock_line=clock_line,
+            sync_note=None,
+            user_message="And 2030-01-16?",
+            proposal_snapshot_text=None,
+        )
+        assert block in fork
+
+        _, followup = compose_followup_prompt(
+            action="message",
+            clock_line=clock_line,
+            user_message="What about 2030-01-19?",
+            sync_note=None,
+        )
+        assert self.FORMAT_BLOCK_LINES[0] not in followup
+        assert "<assistant_contract>" not in followup
 
     def test_compose_followup_prompt_message_vs_apply(self):
         clock_line = "2030-01-15 (Tuesday) 10:35 America/Los_Angeles (UTC-08:00)"

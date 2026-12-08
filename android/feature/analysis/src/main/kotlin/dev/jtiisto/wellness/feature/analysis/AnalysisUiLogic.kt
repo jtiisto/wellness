@@ -141,7 +141,8 @@ object AnalysisUiLogic {
 
     /**
      * How far a heading sits below the report's top level: 0 renders display
-     * caps over a rule, 1 body semibold, 2 and deeper body medium.
+     * caps over a rule, 1 the name face, 2 body semibold, 3 and deeper
+     * ink-soft eyebrow caps.
      */
     fun headingRank(level: Int, topLevel: Int): Int = MarkdownParser.headingRank(level, topLevel)
 }

@@ -83,7 +83,8 @@ object MarkdownParser {
 
     /**
      * Relative rank below [topLevel]: `0` renders display caps over a rule,
-     * `1` body semibold, `2` and deeper body medium.
+     * `1` the name face, `2` body semibold, `3` and deeper ink-soft eyebrow
+     * caps. The ramp bottoms out at `3`.
      */
     fun headingRank(level: Int, topLevel: Int): Int =
         (level - topLevel).coerceIn(0, DEEPEST_HEADING_RANK)
@@ -128,7 +129,7 @@ object MarkdownParser {
         }
     }
 
-    private const val DEEPEST_HEADING_RANK = 2
+    private const val DEEPEST_HEADING_RANK = 3
     private const val WORD = "(?:OK|RED|YELLOW|GREEN|PASS|FAIL)"
     private const val DOT = "(?:🟢|🟡|🔴|✅|❌|⚠)"
     private const val VARIATION_SELECTOR = "\\uFE0F"
