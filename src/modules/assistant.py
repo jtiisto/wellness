@@ -2,7 +2,7 @@
 
 Implements the 13 `/api/assistant/*` endpoints, `AttemptCoordinator`
 single-flight lifecycle, shielded `admit_task` admission, subreaper-gated
-process groups (`assistant_gate.py`), mechanical read-only boundary
+process groups (`assistant_gate.py`), per-turn tool permissions
 (`COACH_MCP_READ_ONLY` + `VETTED_MCP_SERVERS`), `turn_timeout_sec` enforcement,
 strict `3.5s` `/stop` budget, and `request_dedup`-first `201` receipts.
 """

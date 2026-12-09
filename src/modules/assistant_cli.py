@@ -410,13 +410,8 @@ def plan_provider_launch(
                 "statusLine": {"enabled": False},
                 "title": {"enabled": False},
                 "permissions": {
-                    "deny": [
-                        "command(*)",
-                        "unsandboxed(*)",
-                        "execute_url(*)",
-                        "read_url(*)",
-                    ],
-                    "allow": ["read_file(*)", "write_file(*)", *mcp_allows],
+                    "deny": ["execute_url(*)", "read_url(*)"],
+                    "allow": ["read_file(*)", "write_file(*)", "command(*)", *mcp_allows],
                 },
             }
         else:
@@ -427,14 +422,8 @@ def plan_provider_launch(
                 "statusLine": {"enabled": False},
                 "title": {"enabled": False},
                 "permissions": {
-                    "deny": [
-                        "write_file(*)",
-                        "command(*)",
-                        "unsandboxed(*)",
-                        "execute_url(*)",
-                        "read_url(*)",
-                    ],
-                    "allow": ["read_file(*)", *mcp_allows],
+                    "deny": ["write_file(*)", "execute_url(*)", "read_url(*)"],
+                    "allow": ["read_file(*)", "command(*)", *mcp_allows],
                 },
             }
 
@@ -469,10 +458,10 @@ def plan_provider_launch(
 
         mcp_wildcards = [f"mcp__{k}__*" for k in vetted_mcp_servers]
         if action == "apply":
-            builtin_tools = "Read,Glob,Grep,Skill,Edit,Write"
+            builtin_tools = "Read,Glob,Grep,Skill,Bash,Edit,Write"
             perm_mode = "acceptEdits"
         else:
-            builtin_tools = "Read,Glob,Grep,Skill"
+            builtin_tools = "Read,Glob,Grep,Skill,Bash"
             perm_mode = "dontAsk"
         allowed_tools = ",".join([builtin_tools, *mcp_wildcards])
 
@@ -511,7 +500,6 @@ def plan_provider_launch(
 
     if provider == "codex":
         vetted_toml = format_codex_mcp_toml(vetted_mcp_servers)
-        sandbox = "workspace-write" if action == "apply" else "read-only"
         common_flags = [
             "--json",
             "--skip-git-repo-check",
@@ -522,7 +510,7 @@ def plan_provider_launch(
             "-c",
             f"mcp_servers={vetted_toml}",
             "-c",
-            f'sandbox_mode="{sandbox}"',
+            'sandbox_mode="danger-full-access"',
             "-c",
             'approval_policy="never"',
         ]
@@ -835,6 +823,11 @@ def build_assistant_contract(local_date: str, clock_line: str, sync_note: str | 
         "blank line followed by unindented `[proposal]` at column 0 on its own final "
         "line — including when answering a follow-up question or revising options while "
         "a proposal remains unapplied.\n"
+        "- Commands: on any turn you may run shell commands and this workspace's scripts "
+        "for analysis, and a script may write its own output files. Run them in the "
+        "foreground and wait for them; never start a "
+        "background process. During `message` turns a command must not change Coach "
+        "plans, databases, or plan files; those changes wait for `apply`.\n"
         "- Coaching safety rules:\n"
         "  (a) Whole-plan `set_workout_plan` / `ingest_training_program` / "
         "`delete_workout_plan` refuse any date with a `workout_session_logs` row, while "
@@ -1130,7 +1123,7 @@ def compose_retry_prompt(
     canonical_intent_body: str | None = None,
     canonical_prior_pairs: list[tuple[str, str]] | None = None,
 ) -> str:
-    """Compose retry prompt, injecting state-inspection guard and refreshing read-only clock."""
+    """Compose retry prompt: state-inspection guard when needed, fresh clock for message retries."""
     body = (
         canonical_intent_body
         if canonical_intent_body is not None
@@ -1179,7 +1172,7 @@ def compose_retry_prompt(
         check_print_arg_budget(composed)
         return composed
 
-    # Read-only message retries always carry the fresh device-local clock.
+    # Message retries always carry the fresh device-local clock.
     eff_date = local_date or clock_line.split(" ", 1)[0]
     if ordinal == 1:
         contract = build_assistant_contract(eff_date, clock_line, sync_note)

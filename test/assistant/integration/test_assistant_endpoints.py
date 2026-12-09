@@ -1199,10 +1199,10 @@ class TestMultiTurnWorkflowAcrossProviders:
         assert Path(invs[1]["cwd"]) == llm_workspace.resolve()
 
 
-# ==================== 3. Mechanical Read-Only Boundary & Ambient Discovery ====================
+# ==================== 3. Per-Turn Tool Permissions, Coach Read-Only Flag & Ambient Discovery ====================
 
 
-class TestMechanicalReadOnlyBoundaryAndAmbientIsolation:
+class TestPerTurnToolPermissionsAndAmbientIsolation:
     @pytest.mark.parametrize("provider", ["agy", "claude", "codex"])
     def test_coach_read_only_blocks_coach_writes_on_turn1_and_resumed_turn2(
         self,
@@ -1269,12 +1269,22 @@ class TestMechanicalReadOnlyBoundaryAndAmbientIsolation:
             assert "COACH_MCP_READ_ONLY" in probe["direct_err"]
             assert probe["child_blocked"] is True
             assert inv["mcp_servers"]["coach-localdb"]["env"]["COACH_MCP_READ_ONLY"] == "1"
+            assert "--dangerously-skip-permissions" not in inv["argv"]
 
             if provider == "agy":
-                assert "--dangerously-skip-permissions" not in inv["argv"]
                 assert "--mode=accept-edits" not in inv["argv"]
                 assert inv["settings"]["agentMode"] == ""
-                assert "write_file(*)" in inv["settings"]["permissions"]["deny"]
+                # Message turns deny file edits but allow commands (owner, 2026-12-08).
+                assert inv["settings"]["permissions"]["deny"] == [
+                    "write_file(*)",
+                    "execute_url(*)",
+                    "read_url(*)",
+                ]
+                assert inv["settings"]["permissions"]["allow"] == [
+                    "read_file(*)",
+                    "command(*)",
+                    *[f"mcp({k}/*)" for k in inv["mcp_servers"]],
+                ]
             elif provider == "claude":
                 assert "--strict-mcp-config" in inv["argv"]
                 assert inv["settings"] == {
@@ -1284,11 +1294,12 @@ class TestMechanicalReadOnlyBoundaryAndAmbientIsolation:
                 pm_idx = inv["argv"].index("--permission-mode")
                 assert inv["argv"][pm_idx + 1] == "dontAsk"
                 tools_idx = inv["argv"].index("--tools")
-                assert inv["argv"][tools_idx + 1] == "Read,Glob,Grep,Skill"
+                assert inv["argv"][tools_idx + 1] == "Read,Glob,Grep,Skill,Bash"
             elif provider == "codex":
                 assert "--ignore-user-config" in inv["argv"]
                 assert "--ignore-rules" in inv["argv"]
-                assert 'sandbox_mode="read-only"' in inv["argv"]
+                assert 'sandbox_mode="danger-full-access"' in inv["argv"]
+                assert not any("read-only" in a for a in inv["argv"])
                 if idx == 1:
                     assert inv["argv"][:2] == ["exec", "resume"]
 

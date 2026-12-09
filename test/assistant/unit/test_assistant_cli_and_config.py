@@ -511,7 +511,16 @@ class TestVettedMcpAndLaunchPlanning:
         ro_settings = json.loads(
             next(a.split("=", 1)[1] for a in t1_msg.cli_argv if a.startswith("--settings="))
         )
-        assert "write_file(*)" in ro_settings["permissions"]["deny"]
+        assert ro_settings["permissions"]["deny"] == [
+            "write_file(*)",
+            "execute_url(*)",
+            "read_url(*)",
+        ]
+        assert ro_settings["permissions"]["allow"] == [
+            "read_file(*)",
+            "command(*)",
+            *[f"mcp({k}/*)" for k in vetted],
+        ]
         assert "mcp(garmy-localdb/*)" in ro_settings["permissions"]["allow"]
 
         # Turn 2+ apply
@@ -536,6 +545,13 @@ class TestVettedMcpAndLaunchPlanning:
         )
         assert "write_file(*)" in apply_settings["permissions"]["allow"]
         assert "write_file(*)" not in apply_settings["permissions"]["deny"]
+        assert apply_settings["permissions"]["deny"] == ["execute_url(*)", "read_url(*)"]
+        assert apply_settings["permissions"]["allow"] == [
+            "read_file(*)",
+            "write_file(*)",
+            "command(*)",
+            *[f"mcp({k}/*)" for k in vetted],
+        ]
 
         # Oversized --print ceiling rejected
         with pytest.raises(PromptTooLargeError):
@@ -579,7 +595,7 @@ class TestVettedMcpAndLaunchPlanning:
         assert "--resume" not in c_t1.cli_argv
         assert "--strict-mcp-config" in c_t1.cli_argv
         assert c_t1.cli_argv[c_t1.cli_argv.index("--permission-mode") + 1] == "dontAsk"
-        assert c_t1.cli_argv[c_t1.cli_argv.index("--tools") + 1] == "Read,Glob,Grep,Skill"
+        assert c_t1.cli_argv[c_t1.cli_argv.index("--tools") + 1] == "Read,Glob,Grep,Skill,Bash"
         assert "mcp__coach-localdb__*" in c_t1.cli_argv[c_t1.cli_argv.index("--allowedTools") + 1]
         assert c_t1.cli_argv[-2:] == ("--model", "sonnet")
 
@@ -601,7 +617,10 @@ class TestVettedMcpAndLaunchPlanning:
         )
         assert c_t2.cli_argv[:3] == ("-p", "--resume", "claude-sid-42")
         assert c_t2.cli_argv[c_t2.cli_argv.index("--permission-mode") + 1] == "acceptEdits"
-        assert c_t2.cli_argv[c_t2.cli_argv.index("--tools") + 1] == "Read,Glob,Grep,Skill,Edit,Write"
+        assert (
+            c_t2.cli_argv[c_t2.cli_argv.index("--tools") + 1]
+            == "Read,Glob,Grep,Skill,Bash,Edit,Write"
+        )
         assert "--model" not in c_t2.cli_argv
 
         # Codex Turn 1 message vs Turn 2 apply
@@ -620,7 +639,7 @@ class TestVettedMcpAndLaunchPlanning:
         assert x_t1.stdin_bytes == b"Codex prompt"
         assert x_t1.cli_argv[0] == "exec"
         assert "resume" not in x_t1.cli_argv
-        assert 'sandbox_mode="read-only"' in x_t1.cli_argv
+        assert 'sandbox_mode="danger-full-access"' in x_t1.cli_argv
         assert 'approval_policy="never"' in x_t1.cli_argv
         assert ("-C" in x_t1.cli_argv) and (str(llm_dir) in x_t1.cli_argv)
         assert x_t1.cli_argv[-3:] == ("-m", "o4-mini", "-")
@@ -637,7 +656,7 @@ class TestVettedMcpAndLaunchPlanning:
             vetted_mcp_servers=vetted,
         )
         assert x_t2.cli_argv[:2] == ("exec", "resume")
-        assert 'sandbox_mode="workspace-write"' in x_t2.cli_argv
+        assert 'sandbox_mode="danger-full-access"' in x_t2.cli_argv
         assert "-C" not in x_t2.cli_argv
         assert x_t2.cli_argv[-4:] == ("-m", "o4-mini", "codex-thread-99", "-")
         assert materialize_provider_preflight(x_t2, data_dir=data_dir, vetted_mcp_servers=vetted) is None
@@ -655,6 +674,94 @@ class TestVettedMcpAndLaunchPlanning:
                 vetted_mcp_servers=vetted,
             )
 
+
+    @pytest.mark.parametrize("resumed", [False, True], ids=["fresh", "resumed"])
+    @pytest.mark.parametrize("action", ["message", "apply"])
+    def test_per_turn_tool_permissions_exact_for_every_provider(
+        self, tmp_path, action: str, resumed: bool
+    ):
+        """Every turn may run commands unsandboxed; only file edits differ by action."""
+        vetted = build_vetted_mcp_servers(
+            coach_db_path=tmp_path / "coach.db",
+            journal_db_path=tmp_path / "journal.db",
+            hr_db_path=tmp_path / "hr.db",
+            coach_read_only=(action == "message"),
+        )
+        data_dir = tmp_path / "data"
+        llm_dir = tmp_path / "llm"
+
+        def _plan(provider: str):
+            return plan_provider_launch(
+                provider=provider,
+                binary_path=Path(f"/usr/local/bin/{provider}"),
+                model=None,
+                action=action,
+                provider_session_id=f"{provider}-sid-2030-01-15" if resumed else None,
+                prompt="Analyse 2030-01-15",
+                data_dir=data_dir,
+                llm_dir=llm_dir,
+                vetted_mcp_servers=vetted,
+            )
+
+        # agy: exact deny/allow lists; command(*) allowed on both actions,
+        # unsandboxed(*) nowhere, write_file(*) denied on message and allowed on apply.
+        agy = _plan("agy")
+        settings_args = [a for a in agy.cli_argv if a.startswith("--settings=")]
+        assert len(settings_args) == 1
+        perms = json.loads(settings_args[0].split("=", 1)[1])["permissions"]
+        mcp_allows = [f"mcp({k}/*)" for k in vetted]
+        if action == "message":
+            assert perms["deny"] == ["write_file(*)", "execute_url(*)", "read_url(*)"]
+            assert perms["allow"] == ["read_file(*)", "command(*)", *mcp_allows]
+            assert "--mode=accept-edits" not in agy.cli_argv
+        else:
+            assert perms["deny"] == ["execute_url(*)", "read_url(*)"]
+            assert perms["allow"] == [
+                "read_file(*)",
+                "write_file(*)",
+                "command(*)",
+                *mcp_allows,
+            ]
+            assert "--mode=accept-edits" in agy.cli_argv
+        assert "command(*)" in perms["allow"]
+        assert "command(*)" not in perms["deny"]
+        assert "unsandboxed(*)" not in perms["allow"]
+        assert "unsandboxed(*)" not in perms["deny"]
+        assert ("write_file(*)" in perms["deny"]) is (action == "message")
+        assert ("write_file(*)" in perms["allow"]) is (action == "apply")
+
+        # claude: Bash in --tools and --allowedTools on both actions; Edit/Write only on apply.
+        claude = _plan("claude")
+        argv = claude.cli_argv
+        tools = argv[argv.index("--tools") + 1]
+        allowed = argv[argv.index("--allowedTools") + 1]
+        mcp_wildcards = [f"mcp__{k}__*" for k in vetted]
+        if action == "message":
+            assert tools == "Read,Glob,Grep,Skill,Bash"
+            assert argv[argv.index("--permission-mode") + 1] == "dontAsk"
+        else:
+            assert tools == "Read,Glob,Grep,Skill,Bash,Edit,Write"
+            assert argv[argv.index("--permission-mode") + 1] == "acceptEdits"
+        assert allowed == ",".join([tools, *mcp_wildcards])
+        assert "Bash" in tools.split(",")
+        assert "Bash" in allowed.split(",")
+        for edit_tool in ("Edit", "Write"):
+            assert (edit_tool in tools.split(",")) is (action == "apply")
+            assert (edit_tool in allowed.split(",")) is (action == "apply")
+
+        # codex: danger-full-access on exec and exec resume, for both actions.
+        codex = _plan("codex")
+        xargv = codex.cli_argv
+        assert xargv[:2] == (("exec", "resume") if resumed else ("exec", "--json"))
+        sandbox_args = [a for a in xargv if a.startswith("sandbox_mode=")]
+        assert sandbox_args == ['sandbox_mode="danger-full-access"']
+        assert xargv[xargv.index(sandbox_args[0]) - 1] == "-c"
+        assert 'approval_policy="never"' in xargv
+        assert not any("read-only" in a or "workspace-write" in a for a in xargv)
+
+        for launch in (agy, claude, codex):
+            assert "--dangerously-skip-permissions" not in launch.cli_argv
+            assert not any("dangerously" in a for a in launch.cli_argv)
 
     def test_coach_read_only_flag_only_on_coach_entry(self, tmp_path):
         ext = {"custom-mcp": {"command": "/opt/bin/custom", "env": {"K": "v"}}}
@@ -1097,6 +1204,31 @@ class TestPromptComposition:
         # Blank line separates the policy list from the block; the block closes the contract.
         assert contract[:block_idx].endswith("emoji.\n\n")
         assert contract.endswith(block + "\n</assistant_contract>")
+
+    COMMANDS_BULLET = (
+        "- Commands: on any turn you may run shell commands and this workspace's scripts "
+        "for analysis, and a script may write its own output files. Run them in the "
+        "foreground and wait for them; never start a "
+        "background process. During `message` turns a command must not change Coach "
+        "plans, databases, or plan files; those changes wait for `apply`."
+    )
+
+    def test_contract_commands_bullet_between_proposal_first_and_safety_rules(self):
+        contract = build_assistant_contract(
+            "2030-01-15", "2030-01-15 (Tuesday) 10:30 UTC", None
+        )
+        lines = contract.splitlines()
+        assert lines.count(self.COMMANDS_BULLET) == 1
+        cmd_idx = lines.index(self.COMMANDS_BULLET)
+        proposal_idx = next(
+            i for i, line in enumerate(lines) if line.startswith("- Proposal-first:")
+        )
+        safety_idx = lines.index("- Coaching safety rules:")
+        assert proposal_idx < cmd_idx < safety_idx
+        # The Proposal-first bullet is one line, so Commands follows it directly
+        # and the safety rules follow Commands directly.
+        assert cmd_idx == proposal_idx + 1
+        assert safety_idx == cmd_idx + 1
 
     def test_format_block_in_turn1_and_fork_but_not_followup(self):
         local_date = "2030-01-15"

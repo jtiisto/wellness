@@ -1037,17 +1037,53 @@ transaction while retaining `request_dedup` (pruned after 24h) and
           background!), `/stop` **immediately returns `409 stop_in_progress`
           with zero post-deadline DB lookups**.
 
-**Mechanical read-only boundary & single vetted MCP registry (`action == "message"` vs `"apply"`):**
+**Ordinary turn vs Apply, commands & single vetted MCP registry (`action == "message"` vs `"apply"`):**
 
-On every non-`Apply` execution (Turn 1 and resumed Turn 2+ alike) two things
-are enforced: the model's own tools, delegated subagents included, have
-read-only access to `llm_dir`; and the turn's own `coach-localdb` process
-refuses every write tool (the flag's scope is stated below; verified in
-synthetic fresh + resumed integration tests across all three providers,
-including delegated calls). Outside both: what a vetted MCP server other than
+Every turn, ordinary or Apply, can run shell commands as the server user
+with no sandbox (owner, 2026-12-08): session feedback needs the coaching
+directory's scripts, which read databases and write files. A command can
+write any file or database the server user can, on any turn; there is no
+read-only boundary around an ordinary turn. Three things still separate a
+non-`Apply` execution (Turn 1 and resumed Turn 2+ alike) from an Apply:
+
+- the turn's own `coach-localdb` process refuses every write tool (the
+  flag's scope is stated below; verified in synthetic fresh + resumed
+  integration tests across all three providers). This is the only one of
+  the three that holds whatever the model does with its other tools short
+  of opening `coach.db` from a command;
+- under `claude` and `agy` the file-edit tools are absent or denied.
+  `codex` gets the same tools on both actions, its shell and its patch
+  tool included, so for `codex` this item does not exist;
+- the prompt contract's proposal-first rule, which also covers commands.
+
+*Commands, measured* (2026-12-08, synthetic directory beside the data
+directory, `agy` 1.5.26, `claude` 2.1.330, `codex-cli` 0.167.0): on an
+ordinary turn and on Apply each provider ran a script in `llm_dir`, a
+pipeline, and a read of a file outside `llm_dir`, with no approval prompt;
+the script wrote inside and outside `llm_dir`. A thread started before
+commands were allowed resumed with them under each provider. On an ordinary
+turn `agy` refused a file edit and `claude` had no edit tool.
+
+A command the model starts in the background can fail a turn whose other
+work is done. Observed: `agy` waited for the command before emitting its
+result, and `claude` emitted its result and then waited before exiting;
+`codex` exited at once. So under `agy` the turn fails if the command
+outlasts `turn_timeout_sec`, and under `claude` if it outlasts the `2s`
+post-result exit wait. Nothing ends the command while the CLI waits on it.
+The timeout or a Stop tears down the turn's whole process group, the command
+included; after a CLI exit of any outcome the gate sweeps the descendants
+that remain. The contract therefore tells the model to run commands in the foreground, and
+with that line `agy` and `claude` each declined a direct request to start
+one in the background (one trial each). The line reaches a thread with its
+first turn: a thread started before the line existed resumes with commands
+allowed and without it, on every turn until it is replaced by a new thread
+or a fork.
+
+Also outside the three items above: what a vetted MCP server other than
 `coach-localdb` does in its own process, and under `agy` the hooks in the
 coaching directory's `.agents/hooks.json` and the startup of the MCP servers
-in its `.agents/mcp_config.json`, which run as the server user:
+in its `.agents/mcp_config.json`, which run as the server user.
+
 1. **Single vetted MCP registry (`VETTED_MCP_SERVERS`):**
    - Built deterministically from the three in-repo wellness stdio MCP servers
      (`coach-localdb`, `journal-localdb`, `hr-localdb` using
@@ -1078,7 +1114,7 @@ in its `.agents/mcp_config.json`, which run as the server user:
      the user's global MCP and hook configuration excluded.** `agy`
      additionally loads the coaching directory's own `.agents/`
      configuration (below).
-2. **Effective capability & isolation enforcement per CLI provider (fresh & resumed turns):**
+2. **Tool permissions & isolation per CLI provider (fresh & resumed turns):**
    - **`agy` (isolated `HOME = <data_dir>/agy_home`, `cwd = llm_dir`):**
      - *Home.* Before releasing `gate_w`, Assistant rewrites the server-owned
        `0700` directory `<data_dir>/agy_home` on every turn: it writes
@@ -1127,17 +1163,19 @@ in its `.agents/mcp_config.json`, which run as the server user:
        `"agentMode": ""` (`default` mode — avoiding `/plan` artifact writes),
        `"toolPermission": "request-review"`, `"allowNonWorkspaceAccess": false`,
        `"statusLine": {"enabled": false}`, `"title": {"enabled": false}`,
-       `"permissions": {"deny": ["write_file(*)", "command(*)",
-       "unsandboxed(*)", "execute_url(*)", "read_url(*)"], "allow":
-       ["read_file(*)", *[f"mcp({k}/*)" for k in VETTED_MCP_SERVERS]]}` (never
-       `--dangerously-skip-permissions`). Enforced across both the root agent
-       and delegated subagents.
+       `"permissions": {"deny": ["write_file(*)", "execute_url(*)",
+       "read_url(*)"], "allow": ["read_file(*)", "command(*)",
+       *[f"mcp({k}/*)" for k in VETTED_MCP_SERVERS]]}` (never
+       `--dangerously-skip-permissions`). `allowNonWorkspaceAccess` binds the
+       file tools; a command reaches any path. `command(*)` alone runs
+       commands unsandboxed, so the deprecated `unsandboxed(*)` rule is in
+       neither list.
      - *`action == "apply"`:* passes `--mode=accept-edits` (`"agentMode":
        "accept-edits"`, which works even when
        `kernel.apparmor_restrict_unprivileged_userns = 1`) and
-       `--settings <inline JSON>` with `"permissions": {"deny": ["command(*)",
-       "unsandboxed(*)", "execute_url(*)", "read_url(*)"], "allow":
-       ["read_file(*)", "write_file(*)", *[f"mcp({k}/*)" for k in
+       `--settings <inline JSON>` with `"permissions": {"deny":
+       ["execute_url(*)", "read_url(*)"], "allow": ["read_file(*)",
+       "write_file(*)", "command(*)", *[f"mcp({k}/*)" for k in
        VETTED_MCP_SERVERS]]}`.
    - **`claude`:**
      - Writes an Assistant-owned `<data_dir>/assistant_mcp_config.json`
@@ -1146,31 +1184,26 @@ in its `.agents/mcp_config.json`, which run as the server user:
        `--settings '{"disableAllHooks":true,"allowManagedHooksOnly":false}'` on
        **every** turn (excluding all user/project/plugin MCP configs and hooks).
      - *`action == "message"`:* passes `--permission-mode dontAsk --tools
-       "Read,Glob,Grep,Skill" --allowedTools` with
-       `"Read,Glob,Grep,Skill," + ",".join(f"mcp__{k}__*" for k in VETTED_MCP_SERVERS)`
-       (never `--dangerously-skip-permissions`). Empirically verified: built-in
-       `Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `Bash`, `Agent` (subagents),
-       and web tools are completely absent from the session's tool table, and
-       `dontAsk` confines reads to `llm_dir`.
+       "Read,Glob,Grep,Skill,Bash" --allowedTools` with
+       `"Read,Glob,Grep,Skill,Bash," + ",".join(f"mcp__{k}__*" for k in VETTED_MCP_SERVERS)`
+       (never `--dangerously-skip-permissions`). Built-in `Edit`, `Write`,
+       `MultiEdit`, `NotebookEdit`, `Agent` (subagents) and web tools are
+       absent from the session's tool table; `Bash` is allowed whole, so
+       `dontAsk` never has a command to refuse.
      - *`action == "apply"`:* passes `--permission-mode acceptEdits --tools
-       "Read,Glob,Grep,Skill,Edit,Write" --allowedTools` with
-       `"Read,Glob,Grep,Skill,Edit,Write," + ",".join(f"mcp__{k}__*" for k in VETTED_MCP_SERVERS)`
-       (empirically verified to promote cleanly across `--resume <sid>`,
-       confining file writes to `llm_dir` + `coach-localdb`).
+       "Read,Glob,Grep,Skill,Bash,Edit,Write" --allowedTools` with
+       `"Read,Glob,Grep,Skill,Bash,Edit,Write," + ",".join(f"mcp__{k}__*" for k in VETTED_MCP_SERVERS)`
+       (promotes cleanly across `--resume <sid>`).
    - **`codex`:**
      - Passes `--ignore-user-config --ignore-rules -c 'web_search="disabled"'`
        plus explicit `-c 'mcp_servers=<vetted_toml>'` generated strictly from
        `VETTED_MCP_SERVERS` on **every** turn (loading `$CODEX_HOME` auth while
        ignoring user `config.toml` hooks, rules, and non-vetted MCPs).
-     - *`action == "message"`:* passes `-c 'sandbox_mode="read-only"' -c
+     - *Both actions:* passes `-c 'sandbox_mode="danger-full-access"' -c
        'approval_policy="never"'` on **both** `codex exec` (Turn 1) and
-       `codex exec resume` (Turn 2+), enforcing an OS kernel/bubblewrap
-       read-only filesystem across commands, file tools, and any delegated
-       agents while keeping `~/.codex` session state writable.
-     - *`action == "apply"`:* passes `-c 'sandbox_mode="workspace-write"' -c
-       'approval_policy="never"'` on **both** `codex exec` and
-       `codex exec resume` (with `cwd=llm_dir`, confining filesystem writes to
-       `llm_dir` while stdio `coach-localdb` writes to `coach.db`).
+       `codex exec resume` (Turn 2+; a thread started under the former
+       `read-only` mode resumes with it, measured). The two actions differ
+       only in the Coach flag of the registry entry.
 
 **Coach plan changes (no server-side detection):**
 
@@ -2099,9 +2132,9 @@ of `wellness/`), with `llm_dir` as every provider's subprocess working directory
 
 | Provider | Binary resolution | `action == "message"` invocation (via `assistant_gate.py`) | `action == "apply"` invocation (via `assistant_gate.py`) | Prompt transport |
 |---|---|---|---|---|
-| `agy` *(default)* | `ASSISTANT_AGY_BIN` > `PATH` > `~/.local/bin/agy` (`HOME=<data_dir>/agy_home`, `cwd=llm_dir`) | `agy [--conversation=SID] --output-format=stream-json --settings=<ro_settings_json> [--model=M] --print=<prompt>` (no `--dangerously-skip-permissions`; isolated `agy_home` generated from `VETTED_MCP_SERVERS`) | `agy [--conversation=SID] --mode=accept-edits --output-format=stream-json --settings=<apply_settings_json> [--model=M] --print=<prompt>` (same isolated `agy_home`; edits land in `llm_dir` directly) | `argv` (`--print=<prompt>`, `stdin=DEVNULL`; total composed `--print=...` UTF-8 bytes validated `<= 96 KiB` after `request_dedup` check) |
-| `claude` | `ASSISTANT_CLAUDE_BIN` > `PATH` > `~/.local/bin/claude` (`CLAUDECODE=""`) | `claude -p [--resume SID] --verbose --output-format stream-json --strict-mcp-config --mcp-config <data_dir>/assistant_mcp_config.json --settings '{"disableAllHooks":true,"allowManagedHooksOnly":false}' --permission-mode dontAsk --tools "Read,Glob,Grep,Skill" --allowedTools "Read,Glob,Grep,Skill,<vetted_mcp_tools>" [--model M]` | `claude -p [--resume SID] --verbose --output-format stream-json --strict-mcp-config --mcp-config <data_dir>/assistant_mcp_config.json --settings '{"disableAllHooks":true,"allowManagedHooksOnly":false}' --permission-mode acceptEdits --tools "Read,Glob,Grep,Skill,Edit,Write" --allowedTools "Read,Glob,Grep,Skill,Edit,Write,<vetted_mcp_tools>" [--model M]` | `stdin` (UTF-8 bytes + EOF; `cwd=llm_dir`) |
-| `codex` | `ASSISTANT_CODEX_BIN` > `PATH` > `~/.local/bin/codex` | Turn 1: `codex exec --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="read-only"' -c 'approval_policy="never"' -C <llm_dir> [-m M] -`; Turn 2+: `codex exec resume --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="read-only"' -c 'approval_policy="never"' [-m M] <sid> -` | Turn 1: `codex exec --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="workspace-write"' -c 'approval_policy="never"' -C <llm_dir> [-m M] -`; Turn 2+: `codex exec resume --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="workspace-write"' -c 'approval_policy="never"' [-m M] <sid> -` | `stdin` (UTF-8 bytes + EOF; `cwd=llm_dir`) |
+| `agy` *(default)* | `ASSISTANT_AGY_BIN` > `PATH` > `~/.local/bin/agy` (`HOME=<data_dir>/agy_home`, `cwd=llm_dir`) | `agy [--conversation=SID] --output-format=stream-json --settings=<message_settings_json> [--model=M] --print=<prompt>` (no `--dangerously-skip-permissions`; isolated `agy_home` generated from `VETTED_MCP_SERVERS`) | `agy [--conversation=SID] --mode=accept-edits --output-format=stream-json --settings=<apply_settings_json> [--model=M] --print=<prompt>` (same isolated `agy_home`; edits land in `llm_dir` directly) | `argv` (`--print=<prompt>`, `stdin=DEVNULL`; total composed `--print=...` UTF-8 bytes validated `<= 96 KiB` after `request_dedup` check) |
+| `claude` | `ASSISTANT_CLAUDE_BIN` > `PATH` > `~/.local/bin/claude` (`CLAUDECODE=""`) | `claude -p [--resume SID] --verbose --output-format stream-json --strict-mcp-config --mcp-config <data_dir>/assistant_mcp_config.json --settings '{"disableAllHooks":true,"allowManagedHooksOnly":false}' --permission-mode dontAsk --tools "Read,Glob,Grep,Skill,Bash" --allowedTools "Read,Glob,Grep,Skill,Bash,<vetted_mcp_tools>" [--model M]` | `claude -p [--resume SID] --verbose --output-format stream-json --strict-mcp-config --mcp-config <data_dir>/assistant_mcp_config.json --settings '{"disableAllHooks":true,"allowManagedHooksOnly":false}' --permission-mode acceptEdits --tools "Read,Glob,Grep,Skill,Bash,Edit,Write" --allowedTools "Read,Glob,Grep,Skill,Bash,Edit,Write,<vetted_mcp_tools>" [--model M]` | `stdin` (UTF-8 bytes + EOF; `cwd=llm_dir`) |
+| `codex` | `ASSISTANT_CODEX_BIN` > `PATH` > `~/.local/bin/codex` | Turn 1: `codex exec --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="danger-full-access"' -c 'approval_policy="never"' -C <llm_dir> [-m M] -`; Turn 2+: `codex exec resume --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="danger-full-access"' -c 'approval_policy="never"' [-m M] <sid> -` | Turn 1: `codex exec --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="danger-full-access"' -c 'approval_policy="never"' -C <llm_dir> [-m M] -`; Turn 2+: `codex exec resume --json --skip-git-repo-check --ignore-user-config --ignore-rules -c 'web_search="disabled"' -c 'mcp_servers=<vetted_toml>' -c 'sandbox_mode="danger-full-access"' -c 'approval_policy="never"' [-m M] <sid> -` | `stdin` (UTF-8 bytes + EOF; `cwd=llm_dir`) |
 
 **Stream & subprocess mechanics (verified against installed CLIs):**
 - `subprocess.Popen([sys.executable, "-I", str(GATE_SCRIPT_PATH), ...], start_new_session=True, pass_fds=(gate_r, status_w), close_fds=True)` (with `-I` running `assistant_gate` in isolated mode ignoring `PYTHON*`, `cwd`, and user site-packages while forwarding any CLI `PYTHONPATH` via `WELLNESS_GATE_CLEAN_PYTHONPATH`, child-side `gate_r` and `status_w` closed immediately in the parent after `Popen`, raw `O_NONBLOCK` `stdin` detached immediately while `BufferedWriter` is empty, and all four fds closed after joining `inflight_spawn_future` on failure; `stdout`/`stderr` pipes wrapped in `asyncio` `StreamReader`s with `limit=4 * 1024 * 1024`) pauses `assistant_gate` before CLI launch until `(runner_pgid, runner_birth_id, runner_boot_id)` is independently verified against `proc.pid` and durable on **every** turn, and keeps `proc` unreaped by `asyncio` child watchers until `run_attempt` completes group signalling. Any `(ValueError, asyncio.LimitOverrunError, UnicodeDecodeError)` raised while reading NDJSON frames is caught inside `run_attempt`, terminates the process group, and settles the attempt as `failed` (`"CLI emitted an oversized or invalid stream frame"`). Blank lines and unrecognized event types are ignored; malformed JSON lines are logged (truncated) and skipped unless no valid terminal result event arrives.
@@ -2116,8 +2149,9 @@ of `wellness/`), with `llm_dir` as every provider's subprocess working directory
 
 1. **Turn-1 `<assistant_contract>` & per-turn clock header:**
    - **Device-local clock on every turn:** Turn 1 embeds `today` (`YYYY-MM-DD`, weekday) and current local time in `<assistant_contract>` from `request.state.client_zone` (`ClientClockMiddleware` via Android's `X-Client-Zone` / `X-Client-Offset-Min`, falling back to server local zone); resumed `action == "message"` turns prepend `<turn_context>Current local time: …</turn_context>` while `action == "apply"` preserves the resolved dates of the open proposal. Instructs the model to pass explicit `YYYY-MM-DD` date bounds to MCP tools (`get_workout_plan`, `get_workout_logs`) rather than relying on server-date defaults. If the client supplied `sync_note`, it is appended to `<turn_context>`.
-   - **Uniform propose-before-write & proposal retention:** forbids calling Coach MCP write tools or modifying files in `llm_dir` during `action == "message"` turns (enforced mechanically above). Requires inspecting relevant plans, logs, and `llm_dir` plan/context files (`plans/*.md`) first, stating the exact proposed changes, and ending any response that has concrete writes awaiting confirmation with a blank line followed by unindented `[proposal]` at column 0 on its own final line — **including** when answering a follow-up question or revising options while a proposal remains unapplied, so `open_proposal_message_id` advances to the latest response.
+   - **Uniform propose-before-write & proposal retention:** forbids calling Coach MCP write tools or editing files during `action == "message"` turns (the Coach write tools are refused by the flag above; files are a prompt rule, and the Commands line exempts the output files a script writes itself). Requires inspecting relevant plans, logs, and `llm_dir` plan/context files (`plans/*.md`) first, stating the exact proposed changes, and ending any response that has concrete writes awaiting confirmation with a blank line followed by unindented `[proposal]` at column 0 on its own final line — **including** when answering a follow-up question or revising options while a proposal remains unapplied, so `open_proposal_message_id` advances to the latest response.
    - **Coaching safety rules:** (a) whole-plan `set_workout_plan` / `ingest_training_program` / `delete_workout_plan` refuse any date with a `workout_session_logs` row, while `move_workout_plan` refuses only **plan-linked** logs (off-plan `extra_zone2` logs do not block moves); (b) on dates with logged sets, **never** rename (`update_exercise(name=...)`), `remove_exercise`, or `remove_block` an exercise that already has logged sets (`remove_exercise`/`remove_block` intentionally remain unguarded in `coach_mcp` per §Editing plans in place above, so preserving logged exercises is an Assistant policy: cap `target_sets` on the partially-completed exercise to completed sets and `add_exercise` a distinct key for remaining sets); (c) workout moves are strictly **single-workout moves** (no multi-day cascades): verify that `from_date` has an unworked scheduled plan (no plan-linked logs) and that `to_date` is free (no scheduled workout plan), proposing a single `move_workout_plan(from_date, to_date)` call (if `to_date` already has a workout plan, report the conflict and ask how to proceed rather than cascading subsequent days; pass `swap=true` only when the user explicitly asks to swap two days); (d) on `Apply`, keep `coach.db` and `llm_dir` markdown plan files (`plans/*.md`) consistent.
+   - **Commands:** one line. Any turn may run shell commands and the workspace's scripts for analysis, and a script may write its own output files; commands run in the foreground and are waited for, never started in the background; during `action == "message"` turns a command must not change Coach plans, databases or plan files, which wait for Apply.
    - **Status marker contract:** same `[ok]` / `[watch]` / `[act]` vocabulary as Analysis.
    - **Format block:** the contract ends with a short `Format` block for a reply rendered as Markdown on a phone: the verdict in the first line as one sentence; then `##` sections with short titles, `###` only inside a long section; short bullets, one idea each, with status markers at the start of the line; tables only for numeric comparisons, at most three short columns; no code blocks, no links, no closing summary. It is part of `<assistant_contract>`, so it goes wherever the contract is built: a new Turn 1, a Turn-1 retry and every fork (a forked Apply and a recover fork included). Resumed turns and their retries rely on the session and carry no format instruction of their own.
 2. **CommonMark AST `[proposal]` detection & stripping (`markdown-it-py`):** on `completed` turns, the server normalizes `\r\n` / `\r` → `\n`, finds the final non-blank line index `last_idx`, and parses the document with `MarkdownIt("commonmark").parse(norm)` (`markdown-it-py`, pinned at `4.2.0` in `constraints.txt` and added as a direct dependency in `requirements.txt` alongside `assistant`). The trailing `[proposal]` token is accepted and stripped (along with one preceding blank separator line) **iff**:
@@ -2126,11 +2160,11 @@ of `wellness/`), with `llm_dir` as every provider's subprocess working directory
    3. The parsed CommonMark token stream contains a **top-level (`level == 0`) `paragraph_open` token whose source line `.map` is `[last_idx, last_idx + 1]`** (and is the final block in the document) — guaranteeing full CommonMark §4/§5 compliance across fenced code blocks, Types 1–7 HTML blocks (including `# Heading\n<x>\n\`\`\`\n\n[proposal]` and `<div>\n\`\`\`\n\n[proposal]`), nested lists, and blockquotes!
    When accepted, `threads.open_proposal_message_id` is set to this assistant `message.id` (`NULL` otherwise). Unit tests cover both positive (`Simple\n\n[proposal]`, `<div>\n\`\`\`\n\n[proposal]`, `# Heading\n<x>\n\`\`\`\n\n[proposal]`, backtick info-string with `` ` ``, tab-suffixed fence closer) and negative (`<!--\n\n[proposal]`, `<script>\n\n[proposal]`, unclosed fence, indented list item `- item\n\n  [proposal]`, blockquote `> quote\n[proposal]`) fixtures.
 3. **`Apply` turn (`action == "apply"`):** requires `proposal_message_id == threads.open_proposal_message_id` (`409 stale_proposal` on mismatch), snapshots the full resolved proposal markdown + its turn's date context into `messages.proposal_snapshot_text` (and records `consumed_proposal_id = proposal_message_id`), and clears `open_proposal_message_id = NULL` on admission. Empty `message` sends `"Confirmed: apply the proposed changes to the Coach workout plan and any relevant plan markdown files now, then summarize what was updated."` (`display_text = "Apply proposed changes"`); non-empty `message` appends `"Apply with these adjustments:\n<message>"` (`display_text = "Apply: <message>"`).
-4. **Attempt-bound `Retry` (`POST /threads/{id}/retry`):** requires `expected_attempt_id` matching the thread's latest assistant message's `attempt_id` (`409 attempt_mismatch` if another client already retried or advanced the thread), atomically increments `attempt_num`, mints a new `attempt_id` and `started_at`, and resets that assistant row (`status IN ('failed', 'cancelled')`) to `pending`. **Every** retry with `action == "apply"` (using `proposal_snapshot_text` so proposal dates stay frozen even across timezone changes or source-thread deletion!) **or** `ordinal >= 3`, and every retry of a fork's Turn 1 (a Turn 1 whose row has decodable stored `prior_pairs_json`, including `[]`; prompt text alone never marks a fork for this rule), injects the state-inspection guard instructing the CLI to inspect current `coach.db` plans and `llm_dir` files before applying remaining changes. Turn 1 (`ordinal == 1`) re-runs from scratch (`provider_session_id` is `NULL`); Turn 2+ (`ordinal >= 3`) resumes `provider_session_id` with the turn's original `action`. To **revise** rather than re-execute a failed `Apply` on a resumable thread, the user sends a normal read-only `action == "message"` turn (or `fork` with `action == "message"`).
+4. **Attempt-bound `Retry` (`POST /threads/{id}/retry`):** requires `expected_attempt_id` matching the thread's latest assistant message's `attempt_id` (`409 attempt_mismatch` if another client already retried or advanced the thread), atomically increments `attempt_num`, mints a new `attempt_id` and `started_at`, and resets that assistant row (`status IN ('failed', 'cancelled')`) to `pending`. **Every** retry with `action == "apply"` (using `proposal_snapshot_text` so proposal dates stay frozen even across timezone changes or source-thread deletion!) **or** `ordinal >= 3`, and every retry of a fork's Turn 1 (a Turn 1 whose row has decodable stored `prior_pairs_json`, including `[]`; prompt text alone never marks a fork for this rule), injects the state-inspection guard instructing the CLI to inspect current `coach.db` plans and `llm_dir` files before applying remaining changes. Turn 1 (`ordinal == 1`) re-runs from scratch (`provider_session_id` is `NULL`); Turn 2+ (`ordinal >= 3`) resumes `provider_session_id` with the turn's original `action`. To **revise** rather than re-execute a failed `Apply` on a resumable thread, the user sends a normal `action == "message"` proposal turn (or `fork` with `action == "message"`).
 5. **Cross-provider `Fork` (`POST /threads/{id}/fork`):** creates a new thread (`forked_from_id = id`) on the chosen `provider`/`model` across three explicit modes:
-   - `action == "recover"`: requires `expected_attempt_id` matching the source thread's latest assistant message (`status IN ('failed', 'cancelled')`, else `409 attempt_mismatch` / `invalid_retry_state`). Copies completed prior pairs + state-inspection guard + the failed turn's original user intent and self-contained `proposal_snapshot_text` (persisted onto the new child's `messages.proposal_snapshot_text` at admission so later deletion of the source thread never breaks child retries!), running with write permissions iff the failed turn had `action == "apply"`.
+   - `action == "recover"`: requires `expected_attempt_id` matching the source thread's latest assistant message (`status IN ('failed', 'cancelled')`, else `409 attempt_mismatch` / `invalid_retry_state`). Copies completed prior pairs + state-inspection guard + the failed turn's original user intent and self-contained `proposal_snapshot_text` (persisted onto the new child's `messages.proposal_snapshot_text` at admission so later deletion of the source thread never breaks child retries!), running with the failed turn's `action`, so as an `Apply` iff the failed turn had `action == "apply"`.
    - `action == "apply"` (source thread has `open_proposal_message_id == proposal_message_id`): copies completed turns + self-contained `proposal_snapshot_text` onto the child turn + state-inspection guard + the `Apply` instruction (plus optional adjustment `message`), clearing `open_proposal_message_id` on the source thread on admission.
-   - `action == "message"`: copies completed turns + state-inspection guard + requires non-blank `message` (continuing or revising on another provider in read-only proposal mode).
+   - `action == "message"`: copies completed turns + state-inspection guard + requires non-blank `message` (continuing or revising on another provider in proposal mode).
    - **Speculative `96 KiB` total argv preparation with `request_dedup`-first precedence:** full `--print=<prompt>` composition and byte measurement run speculatively before `BEGIN IMMEDIATE` (`assistant.json` templates are also validated for NULs and size on load), **deferring** any `404`/`409`/`422` error until `request_dedup` misses as statement 1 inside `BEGIN IMMEDIATE` — so a lost `201` replayed after proposal consumption or source-thread deletion always returns its stored `201` receipt! When `request_dedup` misses, any deferred error is raised immediately, and mutable source-thread state (`open_proposal_message_id`, `expected_attempt_id`, `resumable`, transcript tail) is re-verified inside `BEGIN IMMEDIATE` (recomputing and re-checking the `98,304` UTF-8 byte ceiling if changed). Historical `/fork` context is trimmed newest-first (`proposal_snapshot_text` is treated as mandatory untrimmed payload on `Apply`/`recover` so approved proposal targets are never truncated!); if mandatory content exceeds `98,304` UTF-8 bytes, the endpoint rolls back and returns `422 validation_error` without creating a DB row.
 
 **Configuration & custom starters (`$XDG_CONFIG_HOME/wellness/assistant.json`):**
